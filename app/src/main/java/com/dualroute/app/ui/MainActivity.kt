@@ -18,6 +18,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -62,6 +67,7 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SignalCellularAlt
@@ -225,7 +231,8 @@ class MainActivity : ComponentActivity() {
                             DualRouteVpnService.stop(this)
                         }
                     },
-                    onPoliciesUpdated = { DualRouteVpnService.reload(this) },
+                    onConfigChanged = { reason -> DualRouteVpnService.markConfigPendingRestart(reason) },
+                    onRestartToApply = { DualRouteVpnService.restartToApplyConfig(this) },
                     onRequestLocationPerm = {
                         locationPermLauncher.launch(
                             arrayOf(
@@ -329,7 +336,8 @@ private fun DualRouteApp(
     policyStore: PolicyStore,
     nodeStore: ProxyNodeStore,
     onToggleService: (Boolean) -> Unit,
-    onPoliciesUpdated: () -> Unit,
+    onConfigChanged: (String) -> Unit,
+    onRestartToApply: () -> Unit,
     onRequestLocationPerm: () -> Unit,
     onLaunchQrScanner: ((String) -> Unit) -> Unit,
     loadRawInstalledApps: suspend (includeSystemLabels: Boolean, managedPackages: Set<String>) -> List<RawInstalledApp>,
@@ -340,6 +348,11 @@ private fun DualRouteApp(
     val proxyGroups by nodeStore.groupsFlow.collectAsState()
     val subscriptions by nodeStore.subscriptionsFlow.collectAsState()
     val storeHealth by nodeStore.storeHealthFlow.collectAsState()
+    val restartBanner by remember {
+        DualRouteVpnService.uiState
+            .map { Triple(it.running, it.pendingConfigRestart, it.pendingConfigRestartReason) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = Triple(false, false, null))
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -353,8 +366,8 @@ private fun DualRouteApp(
             if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
                 val retryRes = nodeStore.retryUnlock()
                 if (retryRes.isSuccess) {
-                    onPoliciesUpdated()
-                    snackbarHostState.showSnackbar("加密仓库已重新解锁")
+                    onRestartToApply()
+                    snackbarHostState.showSnackbar("加密仓库已重新解锁并恢复配置")
                 } else {
                     snackbarHostState.showSnackbar(retryRes.exceptionOrNull()?.message ?: "重试解锁失败，原有密文已保留")
                 }
@@ -441,7 +454,68 @@ private fun DualRouteApp(
             )
         },
         bottomBar = {
-            NavigationBar {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                AnimatedVisibility(
+                    visible = restartBanner.first && restartBanner.second,
+                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        tonalElevation = 4.dp,
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.RestartAlt,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "配置已修改，重启后生效",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    val reasonText = restartBanner.third
+                                    if (!reasonText.isNullOrBlank()) {
+                                        Text(
+                                            text = reasonText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    onRestartToApply()
+                                    scope.launch { snackbarHostState.showSnackbar("已重启路由并应用最新配置") }
+                                },
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            ) {
+                                Text("重启")
+                            }
+                        }
+                    }
+                }
+                NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
@@ -514,6 +588,7 @@ private fun DualRouteApp(
                     label = { Text("设置") },
                 )
             }
+            }
         },
     ) { padding ->
         Box(
@@ -546,13 +621,13 @@ private fun DualRouteApp(
                     onSaveRule = { pkg, rule ->
                         scope.launch {
                             policyStore.setRule(pkg, rule)
-                            onPoliciesUpdated()
+                            onConfigChanged("应用分流策略已更新")
                         }
                     },
                     onBatchUpdatePolicy = { pkgs, policy ->
                         scope.launch {
                             policyStore.setPoliciesBatch(pkgs, policy)
-                            onPoliciesUpdated()
+                            onConfigChanged("已批量更新 ${pkgs.size} 个应用策略")
                             snackbarHostState.showSnackbar("已批量将 ${pkgs.size} 个应用设为「${policy.labelZh}」")
                         }
                     },
@@ -566,7 +641,7 @@ private fun DualRouteApp(
                     onToggleProxyFeature = { enabled ->
                         scope.launch {
                             policyStore.setProxyFeatureEnabled(enabled)
-                            onPoliciesUpdated()
+                            onConfigChanged(if (enabled) "已启用代理出站功能" else "已关闭代理出站功能")
                             snackbarHostState.showSnackbar(
                                 if (enabled) "已启用代理出站功能（可添加节点并绑定应用）"
                                 else "已关闭代理出站功能（恢复纯基础策略，零代理开销）"
@@ -576,7 +651,7 @@ private fun DualRouteApp(
                     onSaveNode = { node ->
                         scope.launch {
                             runCatching { nodeStore.saveNode(node) }.onSuccess {
-                                onPoliciesUpdated()
+                                onConfigChanged("代理节点「${node.name}」已更新")
                                 snackbarHostState.showSnackbar("已加密保存节点：${node.name}")
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("保存被阻止：${err.message}")
@@ -590,7 +665,7 @@ private fun DualRouteApp(
                                 nodeStore.pruneNodeIdsFromGroups(setOf(id))
                             }.onSuccess {
                                 policyStore.removeNodeReferences(id)
-                                onPoliciesUpdated()
+                                onConfigChanged("代理节点已删除")
                                 snackbarHostState.showSnackbar("已删除节点（原代理绑定保持失败关闭，不静默直连）")
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("删除被阻止：${err.message}")
@@ -600,7 +675,7 @@ private fun DualRouteApp(
                     onSaveGroup = { grp ->
                         scope.launch {
                             runCatching { nodeStore.saveGroup(grp) }.onSuccess {
-                                onPoliciesUpdated()
+                                onConfigChanged("策略组「${grp.name}」已更新")
                                 snackbarHostState.showSnackbar("已保存策略组：${grp.name}")
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("保存被阻止：${err.message}")
@@ -611,7 +686,7 @@ private fun DualRouteApp(
                         scope.launch {
                             runCatching { nodeStore.deleteGroup(gid) }.onSuccess {
                                 policyStore.removeNodeReferences("group:$gid")
-                                onPoliciesUpdated()
+                                onConfigChanged("策略组已删除")
                                 snackbarHostState.showSnackbar("已删除策略组")
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("删除被阻止：${err.message}")
@@ -623,7 +698,7 @@ private fun DualRouteApp(
                             val res = ProxyUriParser.parseBatch(raw)
                             if (res.nodes.isNotEmpty()) {
                                 runCatching { nodeStore.addNodesBatch(res.nodes) }.onSuccess {
-                                    onPoliciesUpdated()
+                                    onConfigChanged("已导入 ${res.nodes.size} 个代理节点")
                                     val extra = if (res.warnings.isNotEmpty()) "（${res.warnings.joinToString("；")}）" else ""
                                     snackbarHostState.showSnackbar("已加密导入 ${res.nodes.size} 个节点$extra")
                                 }.onFailure { err ->
@@ -641,7 +716,7 @@ private fun DualRouteApp(
                                 val res = ProxyUriParser.parseBatch(scanned)
                                 if (res.nodes.isNotEmpty()) {
                                     runCatching { nodeStore.addNodesBatch(res.nodes) }.onSuccess {
-                                        onPoliciesUpdated()
+                                        onConfigChanged("已扫码导入 ${res.nodes.size} 个节点")
                                         snackbarHostState.showSnackbar("扫码导入 ${res.nodes.size} 个节点：${res.nodes.first().name}")
                                     }.onFailure { err ->
                                         snackbarHostState.showSnackbar("扫码导入被阻止：${err.message}")
@@ -682,7 +757,7 @@ private fun DualRouteApp(
                                             for (rid in removedIds) {
                                                 policyStore.removeNodeReferences(rid)
                                             }
-                                            onPoliciesUpdated()
+                                            onConfigChanged("订阅「${sub.name}」已刷新")
                                             val warn = if (res.warnings.isNotEmpty()) "，${res.warnings.joinToString("；")}" else ""
                                             snackbarHostState.showSnackbar("订阅「${sub.name}」已更新：${res.nodes.size} 个节点$warn")
                                         }.onFailure { err ->
@@ -709,7 +784,7 @@ private fun DualRouteApp(
                                 for (rid in removedIds) {
                                     policyStore.removeNodeReferences(rid)
                                 }
-                                onPoliciesUpdated()
+                                onConfigChanged("订阅及其节点已删除")
                                 snackbarHostState.showSnackbar("已删除订阅及其 ${removedIds.size} 个节点")
                             }.onFailure { err ->
                                 snackbarHostState.showSnackbar("删除被阻止：${err.message}")
@@ -731,7 +806,7 @@ private fun DualRouteApp(
                     onToggleResetFallback = { enabled ->
                         scope.launch {
                             policyStore.setResetFallbackOnRecovery(enabled)
-                            onPoliciesUpdated()
+                            onConfigChanged("网络恢复重连设置已更新")
                         }
                     },
                     onToggleAutoStart = { enabled ->
@@ -755,28 +830,28 @@ private fun DualRouteApp(
                     onToggleLanBypass = { enabled ->
                         scope.launch {
                             policyStore.setLanBypassEnabled(enabled)
-                            onPoliciesUpdated()
+                            onConfigChanged("局域网直连绕过设置已更新")
                         }
                     },
                     onSelectWifiDns = { mode, customRaw ->
                         scope.launch {
                             policyStore.setWifiDns(mode, customRaw)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("Wi-Fi 直连 DNS 已切换为：${formatWifiDnsLabel(mode, customRaw)}")
+                            onConfigChanged("Wi-Fi 直连 DNS 已修改")
+                            snackbarHostState.showSnackbar("Wi-Fi 直连 DNS 已保存：${formatWifiDnsLabel(mode, customRaw)}")
                         }
                     },
                     onSelectProxyDns = { mode, customRaw ->
                         scope.launch {
                             policyStore.setProxyDns(mode, customRaw)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("代理远程 DNS 已保存为：${formatProxyDnsLabel(mode, customRaw)}")
+                            onConfigChanged("代理远程 DNS 已修改")
+                            snackbarHostState.showSnackbar("代理远程 DNS 已保存：${formatProxyDnsLabel(mode, customRaw)}")
                         }
                     },
                     onSelectCellularDns = { mode, customRaw ->
                         scope.launch {
                             policyStore.setCellularDns(mode, customRaw)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("移动数据 DNS 已切换为：${formatCellularDnsLabel(mode, customRaw)}")
+                            onConfigChanged("漫游 / 移动数据 DNS 已修改")
+                            snackbarHostState.showSnackbar("移动数据 DNS 已保存：${formatCellularDnsLabel(mode, customRaw)}")
                         }
                     },
                     onToggleSystemApps = { enabled ->
@@ -805,7 +880,7 @@ private fun DualRouteApp(
                                 for (s in summary.subscriptions) {
                                     nodeStore.saveSubscription(s)
                                 }
-                                onPoliciesUpdated()
+                                onConfigChanged("已导入规则备份")
                                 val parts = buildList {
                                     add("${summary.ruleCount} 条规则")
                                     if (summary.groupCount > 0) add("${summary.groupCount} 个策略组")
@@ -820,7 +895,7 @@ private fun DualRouteApp(
                     onResetAll = {
                         scope.launch {
                             policyStore.resetAllPolicies()
-                            onPoliciesUpdated()
+                            onConfigChanged("全部应用规则已重置")
                             snackbarHostState.showSnackbar("已重置全部应用为系统默认")
                         }
                     },

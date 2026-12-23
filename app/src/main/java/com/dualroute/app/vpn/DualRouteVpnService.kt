@@ -72,10 +72,28 @@ data class ServiceUiState(
     val statusText: String = "未运行",
     val managedAppCount: Int = 0,
     val lastError: String? = null,
+    val pendingConfigRestart: Boolean = false,
+    val pendingConfigRestartReason: String? = null,
     val networks: DualNetworkSnapshot = DualNetworkSnapshot(),
     val stats: EngineStatsUi = EngineStatsUi(),
     val widgetProxySummary: WidgetProxySummary = WidgetProxySummary(),
 )
+
+internal fun applyPendingRestartMark(state: ServiceUiState, reason: String?): ServiceUiState {
+    if (!state.running) return state
+    return state.copy(
+        pendingConfigRestart = true,
+        pendingConfigRestartReason = reason?.takeIf { it.isNotBlank() } ?: state.pendingConfigRestartReason,
+    )
+}
+
+internal fun clearPendingRestartMark(state: ServiceUiState): ServiceUiState {
+    if (!state.pendingConfigRestart && state.pendingConfigRestartReason == null) return state
+    return state.copy(
+        pendingConfigRestart = false,
+        pendingConfigRestartReason = null,
+    )
+}
 
 class DualRouteVpnService : VpnService() {
 
@@ -87,6 +105,7 @@ class DualRouteVpnService : VpnService() {
         const val ACTION_PROBE_PROXIES = "com.dualroute.app.PROBE_PROXIES"
         const val ACTION_PROBE_GROUP = "com.dualroute.app.PROBE_GROUP"
         const val EXTRA_GROUP_ID = "group_id"
+        const val EXTRA_USER_RESTART = "user_restart"
         const val ACTION_REFRESH_WIFI_SSID = "com.dualroute.app.REFRESH_WIFI_SSID"
 
         private const val TAG = "DualRouteVpn"
@@ -131,6 +150,23 @@ class DualRouteVpnService : VpnService() {
                 context.startService(
                     Intent(context, DualRouteVpnService::class.java).setAction(ACTION_RELOAD)
                 )
+            }
+        }
+
+        fun markConfigPendingRestart(reason: String? = null) {
+            _uiState.value = applyPendingRestartMark(_uiState.value, reason)
+        }
+
+        fun restartToApplyConfig(context: Context) {
+            if (_uiState.value.running) {
+                _uiState.value = _uiState.value.copy(statusText = "正在重启应用最新配置...")
+                context.startService(
+                    Intent(context, DualRouteVpnService::class.java)
+                        .setAction(ACTION_RELOAD)
+                        .putExtra(EXTRA_USER_RESTART, true)
+                )
+            } else {
+                _uiState.value = clearPendingRestartMark(_uiState.value)
             }
         }
 
@@ -249,8 +285,9 @@ class DualRouteVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_RELOAD -> {
+                val userRestart = intent.getBooleanExtra(EXTRA_USER_RESTART, false)
                 scope.launch {
-                    serviceMutex.withLock { applyPolicyReload() }
+                    serviceMutex.withLock { applyPolicyReload(userRestart = userRestart) }
                 }
                 return START_STICKY
             }
@@ -355,6 +392,8 @@ class DualRouteVpnService : VpnService() {
                 statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
                 managedAppCount = 0,
                 lastError = null,
+                pendingConfigRestart = false,
+                pendingConfigRestartReason = null,
             )
             updateNotification("待机中 · 0 个受管应用")
             DualRouteTileService.requestSync(applicationContext)
@@ -372,9 +411,10 @@ class DualRouteVpnService : VpnService() {
         scheduleInitialConnectivityProbe()
     }
 
-    private suspend fun applyPolicyReload() {
+    private suspend fun applyPolicyReload(userRestart: Boolean = false) {
         val settings = policyStore.currentSettings()
         resetFallbackOnRecovery = settings.resetFallbackOnRecovery
+        val lanBypassChanged = lanBypassEnabled != settings.lanBypassEnabled
         lanBypassEnabled = settings.lanBypassEnabled
         val proxyToggled = proxyFeatureEnabled != settings.proxyFeatureEnabled
         proxyFeatureEnabled = settings.proxyFeatureEnabled
@@ -383,6 +423,8 @@ class DualRouteVpnService : VpnService() {
             wifiCustomDns != settings.wifiCustomDns ||
             cellularDnsMode != settings.cellularDnsMode ||
             cellularCustomDns != settings.cellularCustomDns
+        val proxyDnsChanged = proxyDnsMode != settings.proxyDnsMode ||
+            proxyCustomDns != settings.proxyCustomDns
         wifiDnsMode = settings.wifiDnsMode
         wifiCustomDns = settings.wifiCustomDns
         cellularDnsMode = settings.cellularDnsMode
@@ -398,8 +440,8 @@ class DualRouteVpnService : VpnService() {
         val needsCellular = newManaged.values.any { it.policy.needsCellularKeepAlive }
         tracker?.updateCellularKeepAlive(needsCellular)
 
-        if (dnsChanged) {
-            pushNetworksToNative(latestSnapshot)
+        if (dnsChanged || userRestart) {
+            pushNetworksToNative(latestSnapshot, force = userRestart)
         }
 
         if (newManaged.isEmpty()) {
@@ -410,6 +452,8 @@ class DualRouteVpnService : VpnService() {
                 statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
                 managedAppCount = 0,
                 lastError = null,
+                pendingConfigRestart = false,
+                pendingConfigRestartReason = null,
             )
             updateNotification("待机中 · 0 个受管应用")
             DualRouteTileService.requestSync(applicationContext)
@@ -417,8 +461,10 @@ class DualRouteVpnService : VpnService() {
             return
         }
 
+        val oldNodes = cachedProxyNodes
         val nodes = if (proxyFeatureEnabled) nodeStore.currentNodes() else emptyList()
         val groups = if (proxyFeatureEnabled) nodeStore.currentGroups() else emptyList()
+        val nodesChanged = oldNodes != nodes
         val storeHealth = nodeStore.storeHealthFlow.value
         if (proxyFeatureEnabled && storeHealth.isLocked) {
             _uiState.value = _uiState.value.copy(
@@ -427,8 +473,9 @@ class DualRouteVpnService : VpnService() {
         }
         pushUidRulesToNative(newManaged, nodes, groups)
 
+        val globalConfigChanged = userRestart && (dnsChanged || proxyDnsChanged || lanBypassChanged || proxyToggled || nodesChanged)
         for ((pkg, newRule) in newManaged) {
-            if (oldRules[pkg] != newRule || (proxyToggled && newRule.hasProxyOutbound)) {
+            if (globalConfigChanged || oldRules[pkg] != newRule || (proxyToggled && newRule.hasProxyOutbound)) {
                 resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
             }
         }
@@ -442,6 +489,8 @@ class DualRouteVpnService : VpnService() {
             _uiState.value = _uiState.value.copy(
                 managedAppCount = managedPackages.size,
                 statusText = "运行中 · 已托管 ${managedPackages.size} 个应用，其余应用绕过 VPN",
+                pendingConfigRestart = false,
+                pendingConfigRestartReason = null,
             )
             updateNotification("运行中 · ${managedPackages.size} 个受管应用")
         }
@@ -518,6 +567,8 @@ class DualRouteVpnService : VpnService() {
                     statusText = status,
                     managedAppCount = actualCount,
                     lastError = partialErr,
+                    pendingConfigRestart = false,
+                    pendingConfigRestartReason = null,
                 )
                 updateNotification("运行中 · $actualCount 个受管应用")
                 startWidgetSyncLoop()
@@ -533,6 +584,8 @@ class DualRouteVpnService : VpnService() {
                     statusText = "运行中 · 保留原接管 ($count 应用)，新配置未生效",
                     managedAppCount = count,
                     lastError = "重建 VPN 失败，已保留原接管保护：${outcome.errorMessage}",
+                    pendingConfigRestart = true,
+                    pendingConfigRestartReason = "新配置未生效，点击重试",
                 )
                 updateNotification("运行中 · 保留原接管 ($count 应用)")
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
@@ -549,6 +602,8 @@ class DualRouteVpnService : VpnService() {
                     statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
                     managedAppCount = count,
                     lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
+                    pendingConfigRestart = true,
+                    pendingConfigRestartReason = "引擎启动失败，点击重试",
                 )
                 updateNotification("引擎异常 · 已保持隔离防泄漏 ($count 应用)")
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
@@ -950,6 +1005,8 @@ class DualRouteVpnService : VpnService() {
             running = false,
             statusText = "已停止",
             managedAppCount = 0,
+            pendingConfigRestart = false,
+            pendingConfigRestartReason = null,
             stats = EngineStatsUi(),
             widgetProxySummary = WidgetProxySummary(),
         )
