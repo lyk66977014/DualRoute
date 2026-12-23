@@ -66,11 +66,15 @@ type TunStack struct {
 }
 
 func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
+	if rawFd < 0 {
+		return nil, fmt.Errorf("invalid tun fd %d", rawFd)
+	}
 	if mtu <= 0 {
 		mtu = 1500
 	}
 	tunFile := os.NewFile(uintptr(rawFd), "dualroute-tun")
 	if tunFile == nil {
+		_ = syscall.Close(rawFd)
 		return nil, fmt.Errorf("invalid tun fd %d", rawFd)
 	}
 
@@ -137,17 +141,31 @@ func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
 }
 
 func (ts *TunStack) Stop() {
+	ts.stopInternal(true)
+}
+
+// StopForHandover tears down a superseded TunStack after its replacement has already started
+// reading the new TUN FD, without flipping router.running to false or stopping health monitors.
+func (ts *TunStack) StopForHandover() {
+	ts.stopInternal(false)
+}
+
+func (ts *TunStack) stopInternal(clearGlobalState bool) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if ts.cancel == nil {
 		return
 	}
-	ts.router.running.Store(false)
+	if clearGlobalState {
+		ts.router.running.Store(false)
+	}
 	ts.cancel()
 	ts.cancel = nil
 
-	ts.router.CloseAllConns()
-	ts.router.health.StopAll()
+	if clearGlobalState {
+		ts.router.CloseAllConns()
+		ts.router.health.StopAll()
+	}
 	if ts.ep != nil {
 		ts.ep.Close()
 	}
@@ -167,7 +185,11 @@ func (ts *TunStack) Stop() {
 		}
 	}
 	ts.wg.Wait()
-	logInfo("gVisor TunStack stopped")
+	if clearGlobalState {
+		logInfo("gVisor TunStack stopped")
+	} else {
+		logInfo("gVisor TunStack handed over to replacement TUN")
+	}
 }
 
 func (ts *TunStack) readTunLoop(ctx context.Context, mtu int) {

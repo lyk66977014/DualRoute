@@ -175,6 +175,7 @@ class DualRouteVpnService : VpnService() {
 
     private var tracker: NetworkTracker? = null
     private var tunPfd: ParcelFileDescriptor? = null
+    private var failClosedBlackhole: Boolean = false
     private var statsJob: Job? = null
     private var widgetSyncJob: Job? = null
     private var urlTestJob: Job? = null
@@ -427,82 +428,135 @@ class DualRouteVpnService : VpnService() {
             resolveUid(removedPkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
         }
 
-        if (newManaged.keys != managedPackages || tunPfd == null) {
+        if (newManaged.keys != managedPackages || tunPfd == null || failClosedBlackhole) {
             establishOrRebuildTun(newManaged.keys)
         } else {
             _uiState.value = _uiState.value.copy(
-                managedAppCount = newManaged.size,
-                statusText = "运行中 · 已托管 ${newManaged.size} 个应用，其余应用绕过 VPN",
+                managedAppCount = managedPackages.size,
+                statusText = "运行中 · 已托管 ${managedPackages.size} 个应用，其余应用绕过 VPN",
             )
-            updateNotification("运行中 · ${newManaged.size} 个受管应用")
+            updateNotification("运行中 · ${managedPackages.size} 个受管应用")
         }
         DualRouteTileService.requestSync(applicationContext)
         DualRouteWidgetUpdater.requestUpdate(applicationContext)
     }
 
+    private data class BuiltVpnResult(
+        val builder: Builder,
+        val addedPackages: Set<String>,
+        val failedPackages: Set<String>,
+    )
+
     private fun establishOrRebuildTun(pkgs: Set<String>) {
-        closeTunAndEngine()
-
+        val oldPfd = tunPfd
+        val oldManaged = managedPackages
         val tryExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-        var errorMsg: String? = null
-        var pfd: ParcelFileDescriptor? = null
-
         val attempts = if (tryExclude) listOf(true, false) else listOf(false)
-        for (excludeMulticast in attempts) {
-            val builder = buildVpnBuilder(pkgs, excludeMulticast)
-            if (builder == null) {
-                errorMsg = "未找到有效的已安装受管应用"
-                break
-            }
-            try {
-                pfd = builder.establish()
-                if (pfd != null) break
-                errorMsg = "VPN 权限未授予或被系统拒绝"
-                break
-            } catch (e: Exception) {
-                Log.w(TAG, "establish(excludeMulticast=$excludeMulticast) threw: ${e.message}")
-                errorMsg = e.message
-            }
-        }
 
-        if (pfd == null) {
-            _uiState.value = _uiState.value.copy(
-                running = false,
-                statusText = "启动失败",
-                lastError = errorMsg ?: "无法建立 VPN 接口",
-            )
-            stopAllLocked(stopSelfNow = true)
-            return
-        }
-
-        tunPfd = pfd
-        managedPackages = pkgs.toSet()
-
-        pushNetworksToNative(latestSnapshot, force = true)
-        val rawFd = pfd.detachFd()
-        val rc = NativeEngine.nativeStart(rawFd, TUN_MTU, nativeCallback)
-        if (rc != 0) {
-            _uiState.value = _uiState.value.copy(
-                running = false,
-                statusText = "引擎启动失败 ($rc)",
-                lastError = "Go gVisor 原生引擎启动失败 (code=$rc)",
-            )
-            stopAllLocked(stopSelfNow = true)
-            return
-        }
-
-        _uiState.value = _uiState.value.copy(
-            running = true,
-            statusText = "运行中 · 已托管 ${pkgs.size} 个应用，其余应用绕过 VPN",
-            managedAppCount = pkgs.size,
-            lastError = null,
+        val outcome = TunHandoverCoordinator.execute(
+            requestedPackages = pkgs,
+            existingTun = oldPfd,
+            existingManaged = oldManaged,
+            attempts = attempts,
+            establishAttempt = { excludeMulticast ->
+                val built = buildVpnBuilder(pkgs, excludeMulticast)
+                if (built == null) {
+                    TunAttemptResult.NoValidApps("未找到有效的已安装受管应用")
+                } else {
+                    try {
+                        val established = built.builder.establish()
+                        if (established != null) {
+                            TunAttemptResult.Established(
+                                tun = established,
+                                addedPackages = built.addedPackages,
+                                failedPackages = built.failedPackages,
+                            )
+                        } else {
+                            TunAttemptResult.EstablishDenied("VPN 权限未授予或被系统拒绝")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "establish(excludeMulticast=$excludeMulticast) threw: ${e.message}")
+                        TunAttemptResult.EstablishThrew(e.message ?: "establish() 异常")
+                    }
+                }
+            },
+            beforeNativeStart = { pushNetworksToNative(latestSnapshot, force = true) },
+            startNativeEngine = { newPfd ->
+                val dupFd = runCatching { ParcelFileDescriptor.dup(newPfd.fileDescriptor) }.getOrNull()
+                    ?: return@execute -2
+                NativeEngine.nativeStart(dupFd.detachFd(), TUN_MTU, nativeCallback)
+            },
+            closeTun = { pfd -> runCatching { pfd.close() } },
         )
-        updateNotification("运行中 · ${pkgs.size} 个受管应用")
-        startWidgetSyncLoop()
-        DualRouteWidgetUpdater.requestUpdate(applicationContext)
+
+        when (outcome) {
+            is TunHandoverOutcome.Active -> {
+                tunPfd = outcome.activeTun
+                managedPackages = outcome.managedPackages
+                failClosedBlackhole = false
+                val actualCount = outcome.managedPackages.size
+                val partialErr = if (outcome.failedPackages.isNotEmpty()) {
+                    "部分受管应用添加失败 (${outcome.failedPackages.size}): ${outcome.failedPackages.joinToString(", ")}"
+                } else {
+                    null
+                }
+                val status = if (outcome.failedPackages.isNotEmpty()) {
+                    "运行中 · 实际托管 $actualCount 个应用（${outcome.failedPackages.size} 个未添加）"
+                } else {
+                    "运行中 · 已托管 $actualCount 个应用，其余应用绕过 VPN"
+                }
+                _uiState.value = _uiState.value.copy(
+                    running = true,
+                    statusText = status,
+                    managedAppCount = actualCount,
+                    lastError = partialErr,
+                )
+                updateNotification("运行中 · $actualCount 个受管应用")
+                startWidgetSyncLoop()
+                DualRouteWidgetUpdater.requestUpdate(applicationContext)
+            }
+            is TunHandoverOutcome.PreservedExisting -> {
+                // Establish failed BEFORE Android replaced the old TUN: keep the active old TUN & managed set intact!
+                tunPfd = outcome.activeTun
+                managedPackages = outcome.managedPackages
+                val count = outcome.managedPackages.size
+                _uiState.value = _uiState.value.copy(
+                    running = true,
+                    statusText = "运行中 · 保留原接管 ($count 应用)，新配置未生效",
+                    managedAppCount = count,
+                    lastError = "重建 VPN 失败，已保留原接管保护：${outcome.errorMessage}",
+                )
+                updateNotification("运行中 · 保留原接管 ($count 应用)")
+                DualRouteWidgetUpdater.requestUpdate(applicationContext)
+            }
+            is TunHandoverOutcome.FailClosedBlackhole -> {
+                // Android ALREADY handed over routes to newTun, but native engine failed to start.
+                // Hold newTun open as a fail-closed blackhole so protected apps NEVER leak to system default route.
+                tunPfd = outcome.blackholeTun
+                managedPackages = outcome.managedPackages
+                failClosedBlackhole = true
+                val count = outcome.managedPackages.size
+                _uiState.value = _uiState.value.copy(
+                    running = true,
+                    statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
+                    managedAppCount = count,
+                    lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
+                )
+                updateNotification("引擎异常 · 已保持隔离防泄漏 ($count 应用)")
+                DualRouteWidgetUpdater.requestUpdate(applicationContext)
+            }
+            is TunHandoverOutcome.InitialFailed -> {
+                _uiState.value = _uiState.value.copy(
+                    running = false,
+                    statusText = "启动失败",
+                    lastError = outcome.errorMessage,
+                )
+                stopAllLocked(stopSelfNow = true)
+            }
+        }
     }
 
-    private fun buildVpnBuilder(pkgs: Set<String>, excludeMulticast: Boolean): Builder? {
+    private fun buildVpnBuilder(pkgs: Set<String>, excludeMulticast: Boolean): BuiltVpnResult? {
         val builder = Builder()
             .setSession("双网路由 DualRoute")
             .setMtu(TUN_MTU)
@@ -533,17 +587,19 @@ class DualRouteVpnService : VpnService() {
             }.onFailure { Log.w(TAG, "excludeRoute skipped: ${it.message}") }
         }
 
-        var added = 0
+        val added = LinkedHashSet<String>()
+        val failed = LinkedHashSet<String>()
         for (pkg in pkgs) {
             if (pkg == packageName) continue
             runCatching {
                 builder.addAllowedApplication(pkg)
-                added++
+                added.add(pkg)
             }.onFailure {
                 Log.w(TAG, "addAllowedApplication failed for $pkg: ${it.message}")
+                failed.add(pkg)
             }
         }
-        return if (added > 0) builder else null
+        return if (added.isNotEmpty()) BuiltVpnResult(builder, added, failed) else null
     }
 
     private fun handleNetworkSnapshot(snap: DualNetworkSnapshot, underlying: List<Network>) {
@@ -855,7 +911,9 @@ class DualRouteVpnService : VpnService() {
 
     private fun closeTunAndEngine() {
         runCatching { NativeEngine.nativeStop() }
+        runCatching { tunPfd?.close() }
         tunPfd = null
+        failClosedBlackhole = false
     }
 
     private fun stopAllLocked(stopSelfNow: Boolean) {

@@ -27,18 +27,25 @@ var (
 //export goStartEngine
 func goStartEngine(tunFd C.int, mtu C.int) C.int {
 	engineMu.Lock()
-	defer engineMu.Unlock()
-
-	if globalTun != nil {
-		globalTun.Stop()
-		globalTun = nil
-	}
+	oldTun := globalTun
 	ts, err := StartTunStack(globalRt, int(tunFd), int(mtu))
 	if err != nil {
+		// Android has already handed over routes to the new TUN when rebuilding; tear down the
+		// obsolete stack cleanly so no stale goroutines or old dup FDs remain leaked.
+		globalTun = nil
+		engineMu.Unlock()
+		if oldTun != nil {
+			oldTun.Stop()
+		}
 		logWarn("StartTunStack failed: " + err.Error())
 		return -1
 	}
 	globalTun = ts
+	engineMu.Unlock()
+
+	if oldTun != nil {
+		oldTun.StopForHandover()
+	}
 	return 0
 }
 

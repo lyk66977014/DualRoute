@@ -1,0 +1,118 @@
+package com.dualroute.app.vpn
+
+/**
+ * Pure, JVM-testable handover coordinator encoding Android VpnService's atomic establish() semantics:
+ * - Never closes the old TUN before establish() succeeds.
+ * - Preserves the active old TUN if establish() or allowed-app building fails during a rebuild.
+ * - Holds the newly established TUN open as a fail-closed blackhole if the native engine fails
+ *   to start after Android has already switched routing to the new TUN (closing the obsolete old TUN).
+ */
+internal sealed class TunAttemptResult<out T> {
+    data class Established<T>(
+        val tun: T,
+        val addedPackages: Set<String>,
+        val failedPackages: Set<String>,
+    ) : TunAttemptResult<T>()
+
+    data class NoValidApps(val message: String) : TunAttemptResult<Nothing>()
+    data class EstablishDenied(val message: String) : TunAttemptResult<Nothing>()
+    data class EstablishThrew(val message: String) : TunAttemptResult<Nothing>()
+}
+
+internal sealed class TunHandoverOutcome<out T> {
+    data class Active<T>(
+        val activeTun: T,
+        val managedPackages: Set<String>,
+        val failedPackages: Set<String>,
+    ) : TunHandoverOutcome<T>()
+
+    data class PreservedExisting<T>(
+        val activeTun: T,
+        val managedPackages: Set<String>,
+        val errorMessage: String,
+    ) : TunHandoverOutcome<T>()
+
+    data class FailClosedBlackhole<T>(
+        val blackholeTun: T,
+        val managedPackages: Set<String>,
+        val failedPackages: Set<String>,
+        val nativeErrorCode: Int,
+    ) : TunHandoverOutcome<T>()
+
+    data class InitialFailed(val errorMessage: String) : TunHandoverOutcome<Nothing>()
+}
+
+internal object TunHandoverCoordinator {
+    fun <T> execute(
+        requestedPackages: Set<String>,
+        existingTun: T?,
+        existingManaged: Set<String>,
+        attempts: List<Boolean>,
+        establishAttempt: (excludeMulticast: Boolean) -> TunAttemptResult<T>,
+        beforeNativeStart: () -> Unit,
+        startNativeEngine: (newTun: T) -> Int,
+        closeTun: (oldTun: T) -> Unit,
+    ): TunHandoverOutcome<T> {
+        var errorMsg: String? = null
+        var established: TunAttemptResult.Established<T>? = null
+
+        for (excludeMulticast in attempts) {
+            when (val res = establishAttempt(excludeMulticast)) {
+                is TunAttemptResult.Established -> {
+                    established = res
+                    break
+                }
+                is TunAttemptResult.NoValidApps -> {
+                    errorMsg = res.message
+                    break
+                }
+                is TunAttemptResult.EstablishDenied -> {
+                    errorMsg = res.message
+                    break
+                }
+                is TunAttemptResult.EstablishThrew -> {
+                    errorMsg = res.message
+                }
+            }
+        }
+
+        if (established == null) {
+            val msg = errorMsg ?: "无法建立 VPN 接口"
+            return if (existingTun != null) {
+                TunHandoverOutcome.PreservedExisting(
+                    activeTun = existingTun,
+                    managedPackages = existingManaged,
+                    errorMessage = msg,
+                )
+            } else {
+                TunHandoverOutcome.InitialFailed(msg)
+            }
+        }
+
+        beforeNativeStart()
+        val rc = startNativeEngine(established.tun)
+        if (rc != 0) {
+            // Android already switched routes to established.tun; close the obsolete old TUN
+            // and keep established.tun open as a fail-closed blackhole to prevent default-route leaks.
+            if (existingTun != null) {
+                closeTun(existingTun)
+            }
+            return TunHandoverOutcome.FailClosedBlackhole(
+                blackholeTun = established.tun,
+                managedPackages = established.addedPackages,
+                failedPackages = established.failedPackages,
+                nativeErrorCode = rc,
+            )
+        }
+
+        // Seamless handover complete: close the superseded old TUN only AFTER new engine is active.
+        if (existingTun != null) {
+            closeTun(existingTun)
+        }
+        return TunHandoverOutcome.Active(
+            activeTun = established.tun,
+            managedPackages = established.addedPackages,
+            failedPackages = established.failedPackages,
+        )
+    }
+}
