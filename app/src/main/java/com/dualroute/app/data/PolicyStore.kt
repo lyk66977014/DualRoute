@@ -147,12 +147,38 @@ class PolicyStore(private val context: Context) {
         }
     }
 
-    private fun stripNode(ref: OutboundRef, nodeId: String): OutboundRef {
-        if (ref.type != OutboundType.PROXY || nodeId !in ref.nodeIds) return ref
-        val remaining = ref.nodeIds.filterNot { it == nodeId }
-        return if (remaining.isEmpty()) OutboundRef(type = OutboundType.DIRECT)
-        else OutboundRef(type = OutboundType.PROXY, nodeIds = remaining)
+    companion object {
+        internal fun stripNode(ref: OutboundRef, nodeId: String): OutboundRef {
+            if (ref.type != OutboundType.PROXY || nodeId !in ref.nodeIds) return ref
+            val remaining = ref.nodeIds.filterNot { it == nodeId }
+            // Preserve explicit PROXY intent even when the last node is deleted so the engine
+            // fails closed (or performs only policy-authorized cross-NIC fallback) instead of
+            // silently downgrading to DIRECT on the same physical network.
+            return OutboundRef(type = OutboundType.PROXY, nodeIds = remaining)
+        }
+
+        internal fun decodeOutbound(obj: JSONObject?): OutboundRef {
+            if (obj == null) return OutboundRef()
+            val type = if (obj.optString("type").equals("PROXY", ignoreCase = true)) {
+                OutboundType.PROXY
+            } else {
+                OutboundType.DIRECT
+            }
+            if (type == OutboundType.DIRECT) {
+                return OutboundRef(type = OutboundType.DIRECT)
+            }
+            val arr = obj.optJSONArray("nodeIds") ?: JSONArray()
+            val ids = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i)
+                if (id.isNotBlank()) ids.add(id)
+            }
+            return OutboundRef(type = OutboundType.PROXY, nodeIds = ids)
+        }
     }
+
+    private fun stripNode(ref: OutboundRef, nodeId: String): OutboundRef =
+        Companion.stripNode(ref, nodeId)
 
     suspend fun setResetFallbackOnRecovery(enabled: Boolean) {
         context.policyDataStore.edit { it[Keys.RESET_FALLBACK_ON_RECOVERY] = enabled }
@@ -354,21 +380,8 @@ class PolicyStore(private val context: Context) {
         )
     }
 
-    private fun decodeOutbound(obj: JSONObject?): OutboundRef {
-        if (obj == null) return OutboundRef()
-        val type = if (obj.optString("type").equals("PROXY", ignoreCase = true)) OutboundType.PROXY else OutboundType.DIRECT
-        val arr = obj.optJSONArray("nodeIds") ?: JSONArray()
-        val ids = ArrayList<String>(arr.length())
-        for (i in 0 until arr.length()) {
-            val id = arr.optString(i)
-            if (id.isNotBlank()) ids.add(id)
-        }
-        return if (type == OutboundType.PROXY && ids.isNotEmpty()) {
-            OutboundRef(type = OutboundType.PROXY, nodeIds = ids)
-        } else {
-            OutboundRef(type = OutboundType.DIRECT)
-        }
-    }
+    private fun decodeOutbound(obj: JSONObject?): OutboundRef =
+        Companion.decodeOutbound(obj)
 
     private fun decodeRules(raw: String): Map<String, AppRoutingRule> {
         if (raw.isBlank()) return emptyMap()

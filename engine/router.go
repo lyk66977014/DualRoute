@@ -510,7 +510,10 @@ func (r *Router) evalSlot(
 	directReason string,
 	proxyReason string,
 ) slotEval {
-	useProxy := proxyEnabled && outRef.Type == OutboundTypeProxy && len(outRef.NodeIDs) > 0
+	// Preserve explicit PROXY intent even when NodeIDs is empty (e.g., last node deleted,
+	// empty subscription group, or restored rules before nodes are imported).
+	// Never silently downgrade a PROXY slot to DIRECT on the same physical network.
+	useProxy := proxyEnabled && outRef.Type == OutboundTypeProxy
 	if !useProxy {
 		if (anyFamily && physHasAnyIP(phys)) || supportsFamily(phys, isV6) {
 			return slotEval{

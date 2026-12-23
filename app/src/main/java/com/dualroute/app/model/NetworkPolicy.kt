@@ -533,6 +533,32 @@ fun expandOutboundNodeIds(
     return out
 }
 
+/**
+ * Expands an [OutboundRef] while strictly preserving explicit [OutboundType.PROXY] intent
+ * even when all referenced nodes/groups currently resolve to an empty candidate list.
+ */
+fun expandOutboundRef(
+    ref: OutboundRef,
+    nodes: List<ProxyNodeConfig>,
+    groups: List<ProxyGroupConfig>,
+    nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
+    activeGroupPrimary: Map<String, String> = emptyMap(),
+    onGroupResolved: ((groupId: String, primaryNodeId: String) -> Unit)? = null,
+): OutboundRef {
+    if (ref.type != OutboundType.PROXY) {
+        return OutboundRef(type = OutboundType.DIRECT)
+    }
+    val ids = expandOutboundNodeIds(
+        rawIds = ref.nodeIds,
+        nodes = nodes,
+        groups = groups,
+        nodeHealth = nodeHealth,
+        activeGroupPrimary = activeGroupPrimary,
+        onGroupResolved = onGroupResolved,
+    )
+    return OutboundRef(type = OutboundType.PROXY, nodeIds = ids)
+}
+
 data class OutboundRef(
     val type: OutboundType = OutboundType.DIRECT,
     val nodeIds: List<String> = emptyList(),
@@ -545,8 +571,7 @@ data class AppRoutingRule(
     val fallbackOnProxyFailure: Boolean = true,
 ) {
     val hasProxyOutbound: Boolean
-        get() = (wifiOutbound.type == OutboundType.PROXY && wifiOutbound.nodeIds.isNotEmpty()) ||
-            (cellularOutbound.type == OutboundType.PROXY && cellularOutbound.nodeIds.isNotEmpty())
+        get() = wifiOutbound.type == OutboundType.PROXY || cellularOutbound.type == OutboundType.PROXY
 }
 
 enum class PhysicalLinkState(val labelZh: String) {

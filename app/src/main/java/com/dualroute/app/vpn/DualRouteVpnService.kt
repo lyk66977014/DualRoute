@@ -38,7 +38,7 @@ import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyGroupMode
 import com.dualroute.app.model.ProxyNodeConfig
 import com.dualroute.app.model.WifiDnsMode
-import com.dualroute.app.model.expandOutboundNodeIds
+import com.dualroute.app.model.expandOutboundRef
 import com.dualroute.app.model.parseCustomDnsServers
 import com.dualroute.app.model.resolveGroupNodeIds
 import com.dualroute.app.ui.MainActivity
@@ -641,29 +641,27 @@ class DualRouteVpnService : VpnService() {
             val uid = resolveUid(pkg) ?: continue
             val expandedWifi = if (r.wifiOutbound.type == OutboundType.PROXY) {
                 collectGroupRefs(r.wifiOutbound.nodeIds)
-                val ids = expandOutboundNodeIds(
-                    rawIds = r.wifiOutbound.nodeIds,
+                expandOutboundRef(
+                    ref = r.wifiOutbound,
                     nodes = nodes,
                     groups = groups,
                     nodeHealth = currentHealth,
                     activeGroupPrimary = activeGroupPrimary,
                     onGroupResolved = onGroupResolved,
                 )
-                if (ids.isNotEmpty()) OutboundRef(OutboundType.PROXY, ids) else OutboundRef(OutboundType.DIRECT)
             } else {
                 r.wifiOutbound
             }
             val expandedCell = if (r.cellularOutbound.type == OutboundType.PROXY) {
                 collectGroupRefs(r.cellularOutbound.nodeIds)
-                val ids = expandOutboundNodeIds(
-                    rawIds = r.cellularOutbound.nodeIds,
+                expandOutboundRef(
+                    ref = r.cellularOutbound,
                     nodes = nodes,
                     groups = groups,
                     nodeHealth = currentHealth,
                     activeGroupPrimary = activeGroupPrimary,
                     onGroupResolved = onGroupResolved,
                 )
-                if (ids.isNotEmpty()) OutboundRef(OutboundType.PROXY, ids) else OutboundRef(OutboundType.DIRECT)
             } else {
                 r.cellularOutbound
             }
