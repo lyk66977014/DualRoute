@@ -417,6 +417,12 @@ class DualRouteVpnService : VpnService() {
 
         val nodes = if (proxyFeatureEnabled) nodeStore.currentNodes() else emptyList()
         val groups = if (proxyFeatureEnabled) nodeStore.currentGroups() else emptyList()
+        val storeHealth = nodeStore.storeHealthFlow.value
+        if (proxyFeatureEnabled && storeHealth.isLocked) {
+            _uiState.value = _uiState.value.copy(
+                lastError = storeHealth.message ?: "加密节点仓库暂不可用，代理绑定保持失败关闭，请重试解锁",
+            )
+        }
         pushUidRulesToNative(newManaged, nodes, groups)
 
         for ((pkg, newRule) in newManaged) {

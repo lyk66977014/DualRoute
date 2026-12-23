@@ -335,8 +335,28 @@ private fun DualRouteApp(
     val proxyNodes by nodeStore.nodesFlow.collectAsState()
     val proxyGroups by nodeStore.groupsFlow.collectAsState()
     val subscriptions by nodeStore.subscriptionsFlow.collectAsState()
+    val storeHealth by nodeStore.storeHealthFlow.collectAsState()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(storeHealth.status, storeHealth.message) {
+        if (storeHealth.isLocked) {
+            val res = snackbarHostState.showSnackbar(
+                message = storeHealth.message ?: "加密节点仓库暂不可用，已保护原有密文并阻止覆盖",
+                actionLabel = "重试解锁",
+                duration = androidx.compose.material3.SnackbarDuration.Long,
+            )
+            if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                val retryRes = nodeStore.retryUnlock()
+                if (retryRes.isSuccess) {
+                    onPoliciesUpdated()
+                    snackbarHostState.showSnackbar("加密仓库已重新解锁")
+                } else {
+                    snackbarHostState.showSnackbar(retryRes.exceptionOrNull()?.message ?: "重试解锁失败，原有密文已保留")
+                }
+            }
+        }
+    }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var rawApps by remember { mutableStateOf<List<RawInstalledApp>>(emptyList()) }
@@ -551,43 +571,60 @@ private fun DualRouteApp(
                     },
                     onSaveNode = { node ->
                         scope.launch {
-                            nodeStore.saveNode(node)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("已加密保存节点：${node.name}")
+                            runCatching { nodeStore.saveNode(node) }.onSuccess {
+                                onPoliciesUpdated()
+                                snackbarHostState.showSnackbar("已加密保存节点：${node.name}")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("保存被阻止：${err.message}")
+                            }
                         }
                     },
                     onDeleteNode = { id ->
                         scope.launch {
-                            nodeStore.deleteNode(id)
-                            nodeStore.pruneNodeIdsFromGroups(setOf(id))
-                            policyStore.removeNodeReferences(id)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("已删除节点并回退关联应用为直连")
+                            runCatching {
+                                nodeStore.deleteNode(id)
+                                nodeStore.pruneNodeIdsFromGroups(setOf(id))
+                            }.onSuccess {
+                                policyStore.removeNodeReferences(id)
+                                onPoliciesUpdated()
+                                snackbarHostState.showSnackbar("已删除节点（原代理绑定保持失败关闭，不静默直连）")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("删除被阻止：${err.message}")
+                            }
                         }
                     },
                     onSaveGroup = { grp ->
                         scope.launch {
-                            nodeStore.saveGroup(grp)
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("已保存策略组：${grp.name}")
+                            runCatching { nodeStore.saveGroup(grp) }.onSuccess {
+                                onPoliciesUpdated()
+                                snackbarHostState.showSnackbar("已保存策略组：${grp.name}")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("保存被阻止：${err.message}")
+                            }
                         }
                     },
                     onDeleteGroup = { gid ->
                         scope.launch {
-                            nodeStore.deleteGroup(gid)
-                            policyStore.removeNodeReferences("group:$gid")
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("已删除策略组")
+                            runCatching { nodeStore.deleteGroup(gid) }.onSuccess {
+                                policyStore.removeNodeReferences("group:$gid")
+                                onPoliciesUpdated()
+                                snackbarHostState.showSnackbar("已删除策略组")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("删除被阻止：${err.message}")
+                            }
                         }
                     },
                     onImportRawLinks = { raw ->
                         scope.launch {
                             val res = ProxyUriParser.parseBatch(raw)
                             if (res.nodes.isNotEmpty()) {
-                                nodeStore.addNodesBatch(res.nodes)
-                                onPoliciesUpdated()
-                                val extra = if (res.warnings.isNotEmpty()) "（${res.warnings.joinToString("；")}）" else ""
-                                snackbarHostState.showSnackbar("已加密导入 ${res.nodes.size} 个节点$extra")
+                                runCatching { nodeStore.addNodesBatch(res.nodes) }.onSuccess {
+                                    onPoliciesUpdated()
+                                    val extra = if (res.warnings.isNotEmpty()) "（${res.warnings.joinToString("；")}）" else ""
+                                    snackbarHostState.showSnackbar("已加密导入 ${res.nodes.size} 个节点$extra")
+                                }.onFailure { err ->
+                                    snackbarHostState.showSnackbar("导入被阻止：${err.message}")
+                                }
                             } else {
                                 val msg = res.warnings.firstOrNull() ?: "未识别到支持的节点链接"
                                 snackbarHostState.showSnackbar("导入失败：$msg")
@@ -599,9 +636,12 @@ private fun DualRouteApp(
                             scope.launch {
                                 val res = ProxyUriParser.parseBatch(scanned)
                                 if (res.nodes.isNotEmpty()) {
-                                    nodeStore.addNodesBatch(res.nodes)
-                                    onPoliciesUpdated()
-                                    snackbarHostState.showSnackbar("扫码导入 ${res.nodes.size} 个节点：${res.nodes.first().name}")
+                                    runCatching { nodeStore.addNodesBatch(res.nodes) }.onSuccess {
+                                        onPoliciesUpdated()
+                                        snackbarHostState.showSnackbar("扫码导入 ${res.nodes.size} 个节点：${res.nodes.first().name}")
+                                    }.onFailure { err ->
+                                        snackbarHostState.showSnackbar("扫码导入被阻止：${err.message}")
+                                    }
                                 } else {
                                     val msg = res.warnings.firstOrNull() ?: "二维码不是支持的代理节点链接"
                                     snackbarHostState.showSnackbar("扫码失败：$msg")
@@ -611,7 +651,9 @@ private fun DualRouteApp(
                     },
                     onSaveSubscription = { sub ->
                         scope.launch {
-                            nodeStore.saveSubscription(sub)
+                            runCatching { nodeStore.saveSubscription(sub) }.onFailure { err ->
+                                snackbarHostState.showSnackbar("保存订阅被阻止：${err.message}")
+                            }
                         }
                     },
                     onRefreshSubscription = { sub ->
@@ -628,14 +670,20 @@ private fun DualRouteApp(
                                             totalBytes = subResult.totalBytes,
                                             expireEpochSec = subResult.expireEpochSec,
                                         )
-                                        val removedIds = nodeStore.replaceSubscriptionNodes(updatedSub, res.nodes)
-                                        nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
-                                        for (rid in removedIds) {
-                                            policyStore.removeNodeReferences(rid)
+                                        runCatching {
+                                            val removedIds = nodeStore.replaceSubscriptionNodes(updatedSub, res.nodes)
+                                            nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
+                                            removedIds
+                                        }.onSuccess { removedIds ->
+                                            for (rid in removedIds) {
+                                                policyStore.removeNodeReferences(rid)
+                                            }
+                                            onPoliciesUpdated()
+                                            val warn = if (res.warnings.isNotEmpty()) "，${res.warnings.joinToString("；")}" else ""
+                                            snackbarHostState.showSnackbar("订阅「${sub.name}」已更新：${res.nodes.size} 个节点$warn")
+                                        }.onFailure { err ->
+                                            snackbarHostState.showSnackbar("刷新写入被阻止：${err.message}")
                                         }
-                                        onPoliciesUpdated()
-                                        val warn = if (res.warnings.isNotEmpty()) "，${res.warnings.joinToString("；")}" else ""
-                                        snackbarHostState.showSnackbar("订阅「${sub.name}」已更新：${res.nodes.size} 个节点$warn")
                                     } else {
                                         snackbarHostState.showSnackbar("订阅「${sub.name}」未解析出有效节点")
                                     }
@@ -649,13 +697,19 @@ private fun DualRouteApp(
                     },
                     onDeleteSubscription = { subId ->
                         scope.launch {
-                            val removedIds = nodeStore.deleteSubscription(subId)
-                            nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
-                            for (rid in removedIds) {
-                                policyStore.removeNodeReferences(rid)
+                            runCatching {
+                                val removedIds = nodeStore.deleteSubscription(subId)
+                                nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
+                                removedIds
+                            }.onSuccess { removedIds ->
+                                for (rid in removedIds) {
+                                    policyStore.removeNodeReferences(rid)
+                                }
+                                onPoliciesUpdated()
+                                snackbarHostState.showSnackbar("已删除订阅及其 ${removedIds.size} 个节点")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("删除被阻止：${err.message}")
                             }
-                            onPoliciesUpdated()
-                            snackbarHostState.showSnackbar("已删除订阅及其 ${removedIds.size} 个节点")
                         }
                     },
                     onProbeGroup = { grp ->

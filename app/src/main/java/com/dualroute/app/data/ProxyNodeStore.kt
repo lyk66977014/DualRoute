@@ -25,132 +25,383 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+enum class EncryptedStoreStatus {
+    EMPTY,
+    READY,
+    KEY_UNAVAILABLE,
+    CIPHERTEXT_UNREADABLE,
+}
+
+data class EncryptedStoreHealth(
+    val status: EncryptedStoreStatus = EncryptedStoreStatus.EMPTY,
+    val message: String? = null,
+    val affectedStores: Set<String> = emptySet(),
+) {
+    val isLocked: Boolean
+        get() = status == EncryptedStoreStatus.KEY_UNAVAILABLE ||
+            status == EncryptedStoreStatus.CIPHERTEXT_UNREADABLE
+}
+
+class ProxyStoreLockedException(
+    val status: EncryptedStoreStatus,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+internal interface VaultCryptoBackend {
+    /**
+     * Resolves an [Aead] primitive without deleting or overwriting any existing key material.
+     * Throws [ProxyStoreLockedException] with [EncryptedStoreStatus.KEY_UNAVAILABLE] if an
+     * existing Keystore-backed keyset or existing ciphertext cannot currently be unlocked.
+     */
+    fun getAead(hasExistingCiphertext: Boolean): Aead
+
+    fun resetCache()
+}
+
+internal typealias AtomicFileReplacer = (src: File, dst: File) -> Unit
+
+internal fun defaultAtomicFileReplace(src: File, dst: File) {
+    try {
+        Files.move(
+            src.toPath(),
+            dst.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE,
+        )
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(
+            src.toPath(),
+            dst.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+    }
+}
+
+private class AndroidKeystoreVaultBackend(
+    private val context: Context,
+    private val keysetName: String,
+    private val localKeysetName: String,
+    private val prefFile: String,
+    private val masterKeyUri: String,
+) : VaultCryptoBackend {
+
+    @Volatile
+    private var cachedAead: Aead? = null
+
+    override fun resetCache() {
+        synchronized(this) {
+            cachedAead = null
+        }
+    }
+
+    override fun getAead(hasExistingCiphertext: Boolean): Aead {
+        cachedAead?.let { return it }
+        synchronized(this) {
+            cachedAead?.let { return it }
+            AeadConfig.register()
+            val prefs = context.getSharedPreferences(prefFile, Context.MODE_PRIVATE)
+            val hasPrimaryKeyset = prefs.contains(keysetName)
+            val hasLegacyLocalKeyset = prefs.contains(localKeysetName)
+
+            // Compatibility path: if a legacy device without Keystore previously stored data under
+            // the app-private local keyset and never created a Keystore-backed keyset, keep reading it.
+            if (!hasPrimaryKeyset && hasLegacyLocalKeyset) {
+                val localHandle = runCatching {
+                    AndroidKeysetManager.Builder()
+                        .withSharedPref(context, localKeysetName, prefFile)
+                        .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                        .build()
+                        .keysetHandle
+                }.getOrElse { e ->
+                    throw ProxyStoreLockedException(
+                        EncryptedStoreStatus.KEY_UNAVAILABLE,
+                        "本地加密密钥暂不可用，已保护原有数据，请重试：${e.message}",
+                        e,
+                    )
+                }
+                val aead = localHandle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+                cachedAead = aead
+                return aead
+            }
+
+            val handle = try {
+                AndroidKeysetManager.Builder()
+                    .withSharedPref(context, keysetName, prefFile)
+                    .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                    .withMasterKeyUri(masterKeyUri)
+                    .build()
+                    .keysetHandle
+            } catch (e: Exception) {
+                // CRITICAL: If a Keystore-backed keyset or any ciphertext file ALREADY exists,
+                // NEVER fall back to generating a new local keyset and NEVER delete existing key material.
+                if (hasPrimaryKeyset || hasExistingCiphertext) {
+                    throw ProxyStoreLockedException(
+                        EncryptedStoreStatus.KEY_UNAVAILABLE,
+                        "Android Keystore 密钥暂不可用，已保留原有加密文件与密钥材料，请稍后重试",
+                        e,
+                    )
+                }
+                // Genuine first-time empty setup on an environment lacking Keystore support.
+                try {
+                    Log.w("DualRouteNodeStore", "Keystore unavailable on fresh install, using app-private keyset: ${e.message}")
+                    AndroidKeysetManager.Builder()
+                        .withSharedPref(context, localKeysetName, prefFile)
+                        .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                        .build()
+                        .keysetHandle
+                } catch (fallbackErr: Exception) {
+                    throw ProxyStoreLockedException(
+                        EncryptedStoreStatus.KEY_UNAVAILABLE,
+                        "加密密钥初始化失败，请重试：${fallbackErr.message}",
+                        fallbackErr,
+                    )
+                }
+            }
+
+            val aead = handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+            cachedAead = aead
+            return aead
+        }
+    }
+}
 
 /**
- * Local encrypted proxy node & subscription store backed by Google Tink + Android Keystore (AES256-GCM).
- * Both node credentials and subscription URLs (which often contain bearer tokens) are AEAD-encrypted at rest.
+ * Local encrypted proxy node, subscription & group store backed by Google Tink + Android Keystore (AES256-GCM).
+ *
+ * Security invariants:
+ * - Clearly distinguishes first-launch EMPTY, transient KEY_UNAVAILABLE, and CIPHERTEXT_UNREADABLE.
+ * - Never deletes or overwrites existing ciphertext or keyset material when Keystore or decryption fails.
+ * - Blocks all mutating operations while locked so subscription refresh / save cannot wipe existing data.
+ * - Writes use durable fsync + `.bak` last-known-good preservation + atomic file replacement.
  */
-class ProxyNodeStore(private val context: Context) {
+class ProxyNodeStore internal constructor(
+    private val baseDir: File,
+    private val cryptoBackend: VaultCryptoBackend,
+    private val sharedState: StoreRuntimeState,
+    private val atomicReplace: AtomicFileReplacer = ::defaultAtomicFileReplace,
+    private val onLogWarn: (String) -> Unit = { msg -> Log.w(TAG, msg) },
+    private val onLogError: (String) -> Unit = { msg -> Log.e(TAG, msg) },
+) {
+
+    constructor(context: Context) : this(
+        baseDir = context.filesDir,
+        cryptoBackend = AndroidKeystoreVaultBackend(
+            context = context.applicationContext,
+            keysetName = KEYSET_NAME,
+            localKeysetName = KEYSET_NAME + "_local",
+            prefFile = KEYSET_PREF_FILE,
+            masterKeyUri = MASTER_KEY_URI,
+        ),
+        sharedState = globalState,
+    )
+
+    internal class StoreRuntimeState {
+        val lock = Mutex()
+        val nodesFlow = MutableStateFlow<List<ProxyNodeConfig>>(emptyList())
+        val subsFlow = MutableStateFlow<List<SubscriptionConfig>>(emptyList())
+        val groupsFlow = MutableStateFlow<List<ProxyGroupConfig>>(emptyList())
+        val healthFlow = MutableStateFlow(EncryptedStoreHealth())
+
+        @Volatile
+        var loadedOnce = false
+
+        @Volatile
+        var subsLoadedOnce = false
+
+        @Volatile
+        var groupsLoadedOnce = false
+
+        val storeErrors = LinkedHashMap<String, Pair<EncryptedStoreStatus, String>>()
+    }
 
     companion object {
         private const val TAG = "DualRouteNodeStore"
         private const val KEYSET_NAME = "dualroute_proxy_keyset"
         private const val KEYSET_PREF_FILE = "dualroute_proxy_keyset_prefs"
         private const val MASTER_KEY_URI = "android-keystore://dualroute_proxy_master_key"
-        private const val STORE_FILE_NAME = "proxy_nodes.enc"
-        private const val SUBS_FILE_NAME = "proxy_subscriptions.enc"
-        private const val GROUPS_FILE_NAME = "proxy_groups.enc"
+        internal const val STORE_FILE_NAME = "proxy_nodes.enc"
+        internal const val SUBS_FILE_NAME = "proxy_subscriptions.enc"
+        internal const val GROUPS_FILE_NAME = "proxy_groups.enc"
         private val AAD_NODES = "dualroute_proxy_nodes_v1".toByteArray(StandardCharsets.UTF_8)
         private val AAD_SUBS = "dualroute_proxy_subs_v1".toByteArray(StandardCharsets.UTF_8)
         private val AAD_GROUPS = "dualroute_proxy_groups_v1".toByteArray(StandardCharsets.UTF_8)
 
-        private val lock = Mutex()
-        private val _nodesFlow = MutableStateFlow<List<ProxyNodeConfig>>(emptyList())
-        private val _subsFlow = MutableStateFlow<List<SubscriptionConfig>>(emptyList())
-        private val _groupsFlow = MutableStateFlow<List<ProxyGroupConfig>>(emptyList())
-
-        @Volatile
-        private var loadedOnce = false
-
-        @Volatile
-        private var subsLoadedOnce = false
-
-        @Volatile
-        private var groupsLoadedOnce = false
+        private val globalState = StoreRuntimeState()
     }
 
-    val nodesFlow: StateFlow<List<ProxyNodeConfig>> = _nodesFlow.asStateFlow()
-    val subscriptionsFlow: StateFlow<List<SubscriptionConfig>> = _subsFlow.asStateFlow()
-    val groupsFlow: StateFlow<List<ProxyGroupConfig>> = _groupsFlow.asStateFlow()
+    val nodesFlow: StateFlow<List<ProxyNodeConfig>> = sharedState.nodesFlow.asStateFlow()
+    val subscriptionsFlow: StateFlow<List<SubscriptionConfig>> = sharedState.subsFlow.asStateFlow()
+    val groupsFlow: StateFlow<List<ProxyGroupConfig>> = sharedState.groupsFlow.asStateFlow()
+    val storeHealthFlow: StateFlow<EncryptedStoreHealth> = sharedState.healthFlow.asStateFlow()
 
-    private val storeFile: File get() = File(context.filesDir, STORE_FILE_NAME)
-    private val subsFile: File get() = File(context.filesDir, SUBS_FILE_NAME)
-    private val groupsFile: File get() = File(context.filesDir, GROUPS_FILE_NAME)
+    private val storeFile: File get() = File(baseDir, STORE_FILE_NAME)
+    private val subsFile: File get() = File(baseDir, SUBS_FILE_NAME)
+    private val groupsFile: File get() = File(baseDir, GROUPS_FILE_NAME)
 
-    @Volatile
-    private var cachedAead: Aead? = null
+    private fun backupFileOf(target: File): File = File(baseDir, "${target.name}.bak")
 
-    private fun getAead(): Aead {
-        cachedAead?.let { return it }
-        synchronized(this) {
-            cachedAead?.let { return it }
-            AeadConfig.register()
-            val handle = try {
-                AndroidKeysetManager.Builder()
-                    .withSharedPref(context, KEYSET_NAME, KEYSET_PREF_FILE)
-                    .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-                    .withMasterKeyUri(MASTER_KEY_URI)
-                    .build()
-                    .keysetHandle
-            } catch (e: Exception) {
-                Log.w(TAG, "Keystore master key unavailable, falling back to app-private keyset: ${e.message}")
-                AndroidKeysetManager.Builder()
-                    .withSharedPref(context, KEYSET_NAME + "_local", KEYSET_PREF_FILE)
-                    .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-                    .build()
-                    .keysetHandle
+    private fun hasAnyExistingCiphertext(): Boolean {
+        return listOf(storeFile, subsFile, groupsFile).any { f ->
+            f.exists() || backupFileOf(f).exists()
+        }
+    }
+
+    private fun getAead(): Aead = cryptoBackend.getAead(hasExistingCiphertext = hasAnyExistingCiphertext())
+
+    private fun recordStoreSuccessLocked(storeKey: String) {
+        sharedState.storeErrors.remove(storeKey)
+        refreshHealthLocked()
+    }
+
+    private fun recordStoreFailureLocked(storeKey: String, status: EncryptedStoreStatus, message: String) {
+        sharedState.storeErrors[storeKey] = status to message
+        refreshHealthLocked()
+    }
+
+    private fun refreshHealthLocked() {
+        if (sharedState.storeErrors.isEmpty()) {
+            val status = if (hasAnyExistingCiphertext()) EncryptedStoreStatus.READY else EncryptedStoreStatus.EMPTY
+            sharedState.healthFlow.value = EncryptedStoreHealth(status = status, message = null, affectedStores = emptySet())
+            return
+        }
+        val hasKeyError = sharedState.storeErrors.values.any { it.first == EncryptedStoreStatus.KEY_UNAVAILABLE }
+        val status = if (hasKeyError) EncryptedStoreStatus.KEY_UNAVAILABLE else EncryptedStoreStatus.CIPHERTEXT_UNREADABLE
+        val firstMsg = sharedState.storeErrors.values.firstOrNull { it.first == status }?.second
+            ?: sharedState.storeErrors.values.first().second
+        sharedState.healthFlow.value = EncryptedStoreHealth(
+            status = status,
+            message = firstMsg,
+            affectedStores = sharedState.storeErrors.keys.toSet(),
+        )
+    }
+
+    private fun assertWritableLocked() {
+        val health = sharedState.healthFlow.value
+        if (health.isLocked) {
+            throw ProxyStoreLockedException(
+                health.status,
+                health.message ?: "加密仓库已锁定保护原有密文，请先重试解锁",
+            )
+        }
+    }
+
+    /**
+     * Retries unlocking the Keystore/AEAD keyset and re-reading all three encrypted stores.
+     * Restores full data and lifts the write lock if a transient Keystore error has cleared.
+     */
+    suspend fun retryUnlock(): Result<Unit> = withContext(Dispatchers.IO) {
+        sharedState.lock.withLock {
+            cryptoBackend.resetCache()
+            sharedState.loadedOnce = false
+            sharedState.subsLoadedOnce = false
+            sharedState.groupsLoadedOnce = false
+            sharedState.storeErrors.clear()
+
+            val nodes = readStoreSafeLocked("nodes", storeFile, AAD_NODES, ::decodeNodes)
+            val subs = readStoreSafeLocked("subscriptions", subsFile, AAD_SUBS, ::decodeSubs)
+            val groups = readStoreSafeLocked("groups", groupsFile, AAD_GROUPS, ::decodeGroups)
+
+            if (nodes != null) {
+                sharedState.nodesFlow.value = nodes
+                sharedState.loadedOnce = true
             }
-            val aead = handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
-            cachedAead = aead
-            return aead
+            if (subs != null) {
+                sharedState.subsFlow.value = subs
+                sharedState.subsLoadedOnce = true
+            }
+            if (groups != null) {
+                sharedState.groupsFlow.value = groups
+                sharedState.groupsLoadedOnce = true
+            }
+
+            val health = sharedState.healthFlow.value
+            if (health.isLocked) {
+                Result.failure(
+                    ProxyStoreLockedException(
+                        health.status,
+                        health.message ?: "加密仓库仍无法解锁，原有密文已保留",
+                    )
+                )
+            } else {
+                Result.success(Unit)
+            }
         }
     }
 
     suspend fun currentNodes(): List<ProxyNodeConfig> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            if (!loadedOnce) {
-                _nodesFlow.value = readNodesLocked()
-                loadedOnce = true
+        sharedState.lock.withLock {
+            if (!sharedState.loadedOnce) {
+                val read = readStoreSafeLocked("nodes", storeFile, AAD_NODES, ::decodeNodes)
+                if (read != null) {
+                    sharedState.nodesFlow.value = read
+                    sharedState.loadedOnce = true
+                }
             }
-            _nodesFlow.value
+            sharedState.nodesFlow.value
         }
     }
 
     suspend fun currentSubscriptions(): List<SubscriptionConfig> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            if (!subsLoadedOnce) {
-                _subsFlow.value = readSubsLocked()
-                subsLoadedOnce = true
+        sharedState.lock.withLock {
+            if (!sharedState.subsLoadedOnce) {
+                val read = readStoreSafeLocked("subscriptions", subsFile, AAD_SUBS, ::decodeSubs)
+                if (read != null) {
+                    sharedState.subsFlow.value = read
+                    sharedState.subsLoadedOnce = true
+                }
             }
-            _subsFlow.value
+            sharedState.subsFlow.value
         }
     }
 
     suspend fun currentGroups(): List<ProxyGroupConfig> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            if (!groupsLoadedOnce) {
-                _groupsFlow.value = readGroupsLocked()
-                groupsLoadedOnce = true
+        sharedState.lock.withLock {
+            if (!sharedState.groupsLoadedOnce) {
+                val read = readStoreSafeLocked("groups", groupsFile, AAD_GROUPS, ::decodeGroups)
+                if (read != null) {
+                    sharedState.groupsFlow.value = read
+                    sharedState.groupsLoadedOnce = true
+                }
             }
-            _groupsFlow.value
+            sharedState.groupsFlow.value
         }
     }
 
     suspend fun saveGroup(group: ProxyGroupConfig) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val list = readGroupsLocked().toMutableList()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readGroupsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == group.id }
             if (idx >= 0) list[idx] = group else list.add(group)
             writeGroupsLocked(list)
-            _groupsFlow.value = list
-            groupsLoadedOnce = true
+            sharedState.groupsFlow.value = list
+            sharedState.groupsLoadedOnce = true
         }
     }
 
     suspend fun deleteGroup(groupId: String) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val list = readGroupsLocked().filterNot { it.id == groupId }
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readGroupsOrThrowLocked().filterNot { it.id == groupId }
             writeGroupsLocked(list)
-            _groupsFlow.value = list
-            groupsLoadedOnce = true
+            sharedState.groupsFlow.value = list
+            sharedState.groupsLoadedOnce = true
         }
     }
 
     suspend fun pruneNodeIdsFromGroups(removedIds: Set<String>) = withContext(Dispatchers.IO) {
         if (removedIds.isEmpty()) return@withContext
-        lock.withLock {
-            val existing = readGroupsLocked()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val existing = readGroupsOrThrowLocked()
             var changed = false
             val updated = existing.map { g ->
                 val kept = g.nodeIds.filterNot { it in removedIds }
@@ -161,15 +412,16 @@ class ProxyNodeStore(private val context: Context) {
             }
             if (changed) {
                 writeGroupsLocked(updated)
-                _groupsFlow.value = updated
-                groupsLoadedOnce = true
+                sharedState.groupsFlow.value = updated
+                sharedState.groupsLoadedOnce = true
             }
         }
     }
 
     suspend fun saveNode(node: ProxyNodeConfig) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val list = readNodesLocked().toMutableList()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readNodesOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == node.id }
             if (idx >= 0) {
                 list[idx] = node
@@ -177,39 +429,42 @@ class ProxyNodeStore(private val context: Context) {
                 list.add(node)
             }
             writeNodesLocked(list)
-            _nodesFlow.value = list
-            loadedOnce = true
+            sharedState.nodesFlow.value = list
+            sharedState.loadedOnce = true
         }
     }
 
     suspend fun addNodesBatch(newNodes: List<ProxyNodeConfig>) = withContext(Dispatchers.IO) {
         if (newNodes.isEmpty()) return@withContext
-        lock.withLock {
-            val list = readNodesLocked().toMutableList()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readNodesOrThrowLocked().toMutableList()
             list.addAll(newNodes)
             writeNodesLocked(list)
-            _nodesFlow.value = list
-            loadedOnce = true
+            sharedState.nodesFlow.value = list
+            sharedState.loadedOnce = true
         }
     }
 
     suspend fun deleteNode(id: String) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val list = readNodesLocked().filterNot { it.id == id }
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readNodesOrThrowLocked().filterNot { it.id == id }
             writeNodesLocked(list)
-            _nodesFlow.value = list
-            loadedOnce = true
+            sharedState.nodesFlow.value = list
+            sharedState.loadedOnce = true
         }
     }
 
     suspend fun saveSubscription(sub: SubscriptionConfig) = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val list = readSubsLocked().toMutableList()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val list = readSubsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == sub.id }
             if (idx >= 0) list[idx] = sub else list.add(sub)
             writeSubsLocked(list)
-            _subsFlow.value = list
-            subsLoadedOnce = true
+            sharedState.subsFlow.value = list
+            sharedState.subsLoadedOnce = true
         }
     }
 
@@ -222,8 +477,10 @@ class ProxyNodeStore(private val context: Context) {
         sub: SubscriptionConfig,
         newNodes: List<ProxyNodeConfig>,
     ): List<String> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val existing = readNodesLocked()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val existing = readNodesOrThrowLocked()
+            val subs = readSubsOrThrowLocked().toMutableList()
             val oldSubNodes = existing.filter { it.subscriptionId == sub.id }
             val keptOther = existing.filterNot { it.subscriptionId == sub.id }
 
@@ -269,10 +526,9 @@ class ProxyNodeStore(private val context: Context) {
 
             val merged = keptOther + stabilizedNewNodes
             writeNodesLocked(merged)
-            _nodesFlow.value = merged
-            loadedOnce = true
+            sharedState.nodesFlow.value = merged
+            sharedState.loadedOnce = true
 
-            val subs = readSubsLocked().toMutableList()
             val updatedSub = sub.copy(
                 lastUpdatedAt = System.currentTimeMillis(),
                 nodeCount = stabilizedNewNodes.size,
@@ -280,8 +536,8 @@ class ProxyNodeStore(private val context: Context) {
             val idx = subs.indexOfFirst { it.id == sub.id }
             if (idx >= 0) subs[idx] = updatedSub else subs.add(updatedSub)
             writeSubsLocked(subs)
-            _subsFlow.value = subs
-            subsLoadedOnce = true
+            sharedState.subsFlow.value = subs
+            sharedState.subsLoadedOnce = true
 
             removedIds
         }
@@ -291,83 +547,160 @@ class ProxyNodeStore(private val context: Context) {
      * Deletes subscription [subId] and all nodes imported from it. Returns IDs of deleted nodes.
      */
     suspend fun deleteSubscription(subId: String): List<String> = withContext(Dispatchers.IO) {
-        lock.withLock {
-            val subs = readSubsLocked().filterNot { it.id == subId }
-            writeSubsLocked(subs)
-            _subsFlow.value = subs
-            subsLoadedOnce = true
-
-            val existing = readNodesLocked()
+        sharedState.lock.withLock {
+            assertWritableLocked()
+            val subs = readSubsOrThrowLocked().filterNot { it.id == subId }
+            val existing = readNodesOrThrowLocked()
             val removedIds = existing.filter { it.subscriptionId == subId }.map { it.id }
             val kept = existing.filterNot { it.subscriptionId == subId }
+
+            writeSubsLocked(subs)
+            sharedState.subsFlow.value = subs
+            sharedState.subsLoadedOnce = true
+
             writeNodesLocked(kept)
-            _nodesFlow.value = kept
-            loadedOnce = true
+            sharedState.nodesFlow.value = kept
+            sharedState.loadedOnce = true
             removedIds
         }
     }
 
-    private fun readNodesLocked(): List<ProxyNodeConfig> {
-        val file = storeFile
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val cipherBytes = file.readBytes()
-            if (cipherBytes.isEmpty()) return emptyList()
-            val plain = getAead().decrypt(cipherBytes, AAD_NODES).toString(StandardCharsets.UTF_8)
-            decodeNodes(plain)
-        }.onFailure {
-            Log.e(TAG, "Failed to decrypt proxy nodes file: ${it.message}")
-        }.getOrDefault(emptyList())
+    private fun <T> readStoreSafeLocked(
+        storeKey: String,
+        target: File,
+        aad: ByteArray,
+        decoder: (String) -> List<T>,
+    ): List<T>? {
+        return try {
+            readStoreOrThrowLocked(storeKey, target, aad, decoder)
+        } catch (e: ProxyStoreLockedException) {
+            onLogError("Encrypted store '$storeKey' locked (${e.status}): ${e.message}")
+            null
+        }
     }
+
+    private fun <T> readStoreOrThrowLocked(
+        storeKey: String,
+        target: File,
+        aad: ByteArray,
+        decoder: (String) -> List<T>,
+    ): List<T> {
+        val bak = backupFileOf(target)
+        val hasTarget = target.exists()
+        val hasBak = bak.exists()
+
+        if (!hasTarget && !hasBak) {
+            // Genuine first-launch empty state (no encrypted file on disk).
+            recordStoreSuccessLocked(storeKey)
+            return emptyList()
+        }
+
+        val aead = try {
+            getAead()
+        } catch (e: ProxyStoreLockedException) {
+            recordStoreFailureLocked(storeKey, e.status, e.message ?: "密钥暂不可用")
+            throw e
+        } catch (e: Exception) {
+            val msg = "Android Keystore 密钥暂不可用，已保护原有加密数据，请重试"
+            recordStoreFailureLocked(storeKey, EncryptedStoreStatus.KEY_UNAVAILABLE, msg)
+            throw ProxyStoreLockedException(EncryptedStoreStatus.KEY_UNAVAILABLE, msg, e)
+        }
+
+        var primaryErr: Throwable? = null
+        if (hasTarget) {
+            try {
+                val plain = aead.decrypt(target.readBytes(), aad).toString(StandardCharsets.UTF_8)
+                val decoded = decoder(plain)
+                recordStoreSuccessLocked(storeKey)
+                return decoded
+            } catch (e: Throwable) {
+                primaryErr = e
+                onLogWarn("Primary encrypted file '${target.name}' unreadable (${e.message}); trying backup")
+            }
+        }
+
+        if (hasBak) {
+            try {
+                val plain = aead.decrypt(bak.readBytes(), aad).toString(StandardCharsets.UTF_8)
+                val decoded = decoder(plain)
+                // Restore primary file from the last intact backup so subsequent reads succeed.
+                runCatching {
+                    val tmp = File(baseDir, "${target.name}.recover.tmp")
+                    writeFileDurable(tmp, bak.readBytes())
+                    atomicReplace(tmp, target)
+                }
+                recordStoreSuccessLocked(storeKey)
+                return decoded
+            } catch (bakErr: Throwable) {
+                onLogError("Backup encrypted file '${bak.name}' also unreadable: ${bakErr.message}")
+                if (primaryErr == null) primaryErr = bakErr
+            }
+        }
+
+        val msg = "已有密文文件（${target.name}）无法解密或校验失败；已保留原文件与密钥并阻止覆盖，请点击重试"
+        recordStoreFailureLocked(storeKey, EncryptedStoreStatus.CIPHERTEXT_UNREADABLE, msg)
+        throw ProxyStoreLockedException(EncryptedStoreStatus.CIPHERTEXT_UNREADABLE, msg, primaryErr)
+    }
+
+    private fun readNodesOrThrowLocked(): List<ProxyNodeConfig> =
+        readStoreOrThrowLocked("nodes", storeFile, AAD_NODES, ::decodeNodes)
+
+    private fun readSubsOrThrowLocked(): List<SubscriptionConfig> =
+        readStoreOrThrowLocked("subscriptions", subsFile, AAD_SUBS, ::decodeSubs)
+
+    private fun readGroupsOrThrowLocked(): List<ProxyGroupConfig> =
+        readStoreOrThrowLocked("groups", groupsFile, AAD_GROUPS, ::decodeGroups)
 
     private fun writeNodesLocked(list: List<ProxyNodeConfig>) {
         val plain = encodeNodes(list).toByteArray(StandardCharsets.UTF_8)
         writeAtomicEncrypted(storeFile, plain, AAD_NODES)
-    }
-
-    private fun readSubsLocked(): List<SubscriptionConfig> {
-        val file = subsFile
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val cipherBytes = file.readBytes()
-            if (cipherBytes.isEmpty()) return emptyList()
-            val plain = getAead().decrypt(cipherBytes, AAD_SUBS).toString(StandardCharsets.UTF_8)
-            decodeSubs(plain)
-        }.onFailure {
-            Log.e(TAG, "Failed to decrypt subscriptions file: ${it.message}")
-        }.getOrDefault(emptyList())
+        recordStoreSuccessLocked("nodes")
     }
 
     private fun writeSubsLocked(list: List<SubscriptionConfig>) {
         val plain = encodeSubs(list).toByteArray(StandardCharsets.UTF_8)
         writeAtomicEncrypted(subsFile, plain, AAD_SUBS)
-    }
-
-    private fun readGroupsLocked(): List<ProxyGroupConfig> {
-        val file = groupsFile
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val cipherBytes = file.readBytes()
-            if (cipherBytes.isEmpty()) return emptyList()
-            val plain = getAead().decrypt(cipherBytes, AAD_GROUPS).toString(StandardCharsets.UTF_8)
-            decodeGroups(plain)
-        }.onFailure {
-            Log.e(TAG, "Failed to decrypt proxy groups file: ${it.message}")
-        }.getOrDefault(emptyList())
+        recordStoreSuccessLocked("subscriptions")
     }
 
     private fun writeGroupsLocked(list: List<ProxyGroupConfig>) {
         val plain = encodeGroups(list).toByteArray(StandardCharsets.UTF_8)
         writeAtomicEncrypted(groupsFile, plain, AAD_GROUPS)
+        recordStoreSuccessLocked("groups")
     }
 
+    private fun writeFileDurable(file: File, bytes: ByteArray) {
+        file.parentFile?.mkdirs()
+        FileOutputStream(file).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+    }
+
+    /**
+     * Durable, recoverable atomic write:
+     * 1) Encrypt and write full new ciphertext to `<target>.tmp` with `fsync`.
+     * 2) Snapshot the existing complete `target` into `<target>.bak` (via `.bak.tmp` + `fsync` + atomic move).
+     * 3) Atomically replace `target` with `<target>.tmp`.
+     * If interrupted at any step, either `target` or `<target>.bak` retains the last complete valid ciphertext.
+     */
     private fun writeAtomicEncrypted(target: File, plain: ByteArray, aad: ByteArray) {
         val cipherBytes = getAead().encrypt(plain, aad)
-        val tmp = File(context.filesDir, "${target.name}.tmp")
-        tmp.writeBytes(cipherBytes)
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(cipherBytes)
-            tmp.delete()
+        val tmp = File(baseDir, "${target.name}.tmp")
+        val bak = backupFileOf(target)
+        val bakTmp = File(baseDir, "${target.name}.bak.tmp")
+        try {
+            writeFileDurable(tmp, cipherBytes)
+            if (target.exists() && target.length() > 0L) {
+                writeFileDurable(bakTmp, target.readBytes())
+                atomicReplace(bakTmp, bak)
+            }
+            atomicReplace(tmp, target)
+        } catch (e: Throwable) {
+            runCatching { if (tmp.exists()) tmp.delete() }
+            runCatching { if (bakTmp.exists()) bakTmp.delete() }
+            throw if (e is IOException) e else IOException("加密文件原子写入失败: ${e.message}", e)
         }
     }
 
