@@ -79,14 +79,18 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -733,10 +737,19 @@ private fun DualRouteApp(
                     onToggleAutoStart = { enabled ->
                         scope.launch {
                             policyStore.setAutoStartOnBoot(enabled)
+                            if (!enabled) {
+                                com.dualroute.app.vpn.BootDelayJobService.cancel(context)
+                            }
                             snackbarHostState.showSnackbar(
-                                if (enabled) "已开启开机自动恢复路由服务（需已授予 VPN 权限与系统自启）"
+                                if (enabled) "已开启开机自动恢复（解锁后延迟 ${settings.autoStartDelaySec} 秒拉起，需已授予 VPN 权限与系统自启）"
                                 else "已关闭开机自动恢复"
                             )
+                        }
+                    },
+                    onSelectAutoStartDelay = { delaySec ->
+                        scope.launch {
+                            policyStore.setAutoStartDelaySec(delaySec)
+                            snackbarHostState.showSnackbar("开机解锁后延迟启动已设为 $delaySec 秒")
                         }
                     },
                     onToggleLanBypass = { enabled ->
@@ -2307,11 +2320,13 @@ private fun LogsScreen(uidToLabel: Map<Int, String>) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
     settings: AppSettings,
     onToggleResetFallback: (Boolean) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
+    onSelectAutoStartDelay: (Int) -> Unit,
     onToggleLanBypass: (Boolean) -> Unit,
     onSelectWifiDns: (WifiDnsMode, String) -> Unit,
     onSelectProxyDns: (ProxyDnsMode, String) -> Unit,
@@ -2448,10 +2463,48 @@ private fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "开机自动恢复路由服务",
-                        subtitle = "重启手机后自动拉起双网路由（需已授予系统 VPN 权限并允许自启动）",
+                        subtitle = "解锁手机后自动延迟拉起双网路由（等待基带、Wi-Fi 与 Keystore 就绪）",
                         checked = settings.autoStartOnBoot,
                         onCheckedChange = onToggleAutoStart,
                     )
+                    if (settings.autoStartOnBoot) {
+                        var delayMenuExpanded by remember { mutableStateOf(false) }
+                        val delayLabel = { sec: Int ->
+                            if (sec == PolicyStore.DEFAULT_AUTO_START_DELAY_SEC) "$sec 秒（推荐）" else "$sec 秒"
+                        }
+                        ExposedDropdownMenuBox(
+                            expanded = delayMenuExpanded,
+                            onExpandedChange = { delayMenuExpanded = it },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            OutlinedTextField(
+                                value = delayLabel(settings.autoStartDelaySec),
+                                onValueChange = {},
+                                readOnly = true,
+                                singleLine = true,
+                                label = { Text("解锁后延迟拉起时间") },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = delayMenuExpanded) },
+                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                                modifier = Modifier
+                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                    .fillMaxWidth(),
+                            )
+                            ExposedDropdownMenu(
+                                expanded = delayMenuExpanded,
+                                onDismissRequest = { delayMenuExpanded = false },
+                            ) {
+                                PolicyStore.AUTO_START_DELAY_OPTIONS_SEC.forEach { sec ->
+                                    DropdownMenuItem(
+                                        text = { Text(delayLabel(sec)) },
+                                        onClick = {
+                                            delayMenuExpanded = false
+                                            onSelectAutoStartDelay(sec)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         FilledTonalButton(
                             onClick = {

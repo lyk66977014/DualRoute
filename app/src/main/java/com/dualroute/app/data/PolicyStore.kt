@@ -3,6 +3,7 @@ package com.dualroute.app.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.dualroute.app.model.AppNetworkPolicy
@@ -30,6 +31,7 @@ data class AppSettings(
     val rules: Map<String, AppRoutingRule> = emptyMap(),
     val resetFallbackOnRecovery: Boolean = true,
     val autoStartOnBoot: Boolean = false,
+    val autoStartDelaySec: Int = PolicyStore.DEFAULT_AUTO_START_DELAY_SEC,
     val showSystemApps: Boolean = false,
     val lanBypassEnabled: Boolean = true,
     val proxyFeatureEnabled: Boolean = false,
@@ -57,6 +59,7 @@ class PolicyStore(private val context: Context) {
         val POLICIES_JSON = stringPreferencesKey("policies_json")
         val RESET_FALLBACK_ON_RECOVERY = booleanPreferencesKey("reset_fallback_on_recovery")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
+        val AUTO_START_DELAY_SEC = intPreferencesKey("auto_start_delay_sec")
         val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         val LAN_BYPASS_ENABLED = booleanPreferencesKey("lan_bypass_enabled")
         val PROXY_FEATURE_ENABLED = booleanPreferencesKey("proxy_feature_enabled")
@@ -74,6 +77,7 @@ class PolicyStore(private val context: Context) {
             rules = decodeRules(raw),
             resetFallbackOnRecovery = prefs[Keys.RESET_FALLBACK_ON_RECOVERY] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
+            autoStartDelaySec = sanitizeAutoStartDelaySec(prefs[Keys.AUTO_START_DELAY_SEC] ?: DEFAULT_AUTO_START_DELAY_SEC),
             showSystemApps = prefs[Keys.SHOW_SYSTEM_APPS] ?: false,
             lanBypassEnabled = prefs[Keys.LAN_BYPASS_ENABLED] ?: true,
             proxyFeatureEnabled = prefs[Keys.PROXY_FEATURE_ENABLED] ?: false,
@@ -148,6 +152,13 @@ class PolicyStore(private val context: Context) {
     }
 
     companion object {
+        const val DEFAULT_AUTO_START_DELAY_SEC = 20
+        val AUTO_START_DELAY_OPTIONS_SEC = listOf(15, 20, 30)
+
+        fun sanitizeAutoStartDelaySec(raw: Int): Int {
+            return if (raw in AUTO_START_DELAY_OPTIONS_SEC) raw else DEFAULT_AUTO_START_DELAY_SEC
+        }
+
         internal fun stripNode(ref: OutboundRef, nodeId: String): OutboundRef {
             if (ref.type != OutboundType.PROXY || nodeId !in ref.nodeIds) return ref
             val remaining = ref.nodeIds.filterNot { it == nodeId }
@@ -186,6 +197,10 @@ class PolicyStore(private val context: Context) {
 
     suspend fun setAutoStartOnBoot(enabled: Boolean) {
         context.policyDataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+    }
+
+    suspend fun setAutoStartDelaySec(delaySec: Int) {
+        context.policyDataStore.edit { it[Keys.AUTO_START_DELAY_SEC] = sanitizeAutoStartDelaySec(delaySec) }
     }
 
     suspend fun setShowSystemApps(enabled: Boolean) {
@@ -236,6 +251,7 @@ class PolicyStore(private val context: Context) {
         root.put("schemaVersion", 6)
         root.put("resetFallbackOnRecovery", s.resetFallbackOnRecovery)
         root.put("autoStartOnBoot", s.autoStartOnBoot)
+        root.put("autoStartDelaySec", s.autoStartDelaySec)
         root.put("lanBypassEnabled", s.lanBypassEnabled)
         root.put("proxyFeatureEnabled", s.proxyFeatureEnabled)
         root.put("wifiDnsMode", s.wifiDnsMode.key)
@@ -345,6 +361,11 @@ class PolicyStore(private val context: Context) {
             }
             if (root.has("autoStartOnBoot")) {
                 prefs[Keys.AUTO_START_ON_BOOT] = root.optBoolean("autoStartOnBoot", false)
+            }
+            if (root.has("autoStartDelaySec")) {
+                prefs[Keys.AUTO_START_DELAY_SEC] = sanitizeAutoStartDelaySec(
+                    root.optInt("autoStartDelaySec", DEFAULT_AUTO_START_DELAY_SEC)
+                )
             }
             if (root.has("lanBypassEnabled")) {
                 prefs[Keys.LAN_BYPASS_ENABLED] = root.optBoolean("lanBypassEnabled", true)

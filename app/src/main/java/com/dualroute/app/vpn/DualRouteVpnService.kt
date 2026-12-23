@@ -113,12 +113,14 @@ class DualRouteVpnService : VpnService() {
         }
 
         fun start(context: Context) {
+            BootDelayJobService.cancel(context)
             context.startForegroundService(
                 Intent(context, DualRouteVpnService::class.java).setAction(ACTION_START)
             )
         }
 
         fun stop(context: Context) {
+            BootDelayJobService.cancel(context)
             context.startService(
                 Intent(context, DualRouteVpnService::class.java).setAction(ACTION_STOP)
             )
