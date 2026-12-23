@@ -16,3 +16,5 @@ DualRoute incorporates zero GPL-3.0 source code. The following third-party libra
 ## MPL-2.0 Notice (XTLS / Xray-core)
 
 When built with `-tags with_xray` (default release build), `libdualroute.so` links against unmodified `github.com/xtls/xray-core` packages under the Mozilla Public License 2.0 (MPL-2.0). Full source code of DualRoute's adapter (`engine/proxy_xray.go`) and dependency pins (`engine/go.mod`, `engine/go.sum`) are published in this repository.
+
+The exact Xray-core source for the Beta APKs is [upstream commit d2758a0 (Go module v1.260327.0)](https://github.com/XTLS/Xray-core/tree/d2758a023cd7f4174a5a5fa4ff66e487d4342ba0). It is available under the [Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/).
