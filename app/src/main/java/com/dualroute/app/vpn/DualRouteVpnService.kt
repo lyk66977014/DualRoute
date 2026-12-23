@@ -97,6 +97,136 @@ internal data class AppliedRuntimeSnapshot(
     val proxyCustomDns: String = "",
 )
 
+internal data class EffectiveSlotSignature(
+    val type: OutboundType,
+    val orderedNodeFingerprints: List<String>,
+)
+
+internal data class EffectivePackageSignature(
+    val policy: AppNetworkPolicy,
+    val fallbackOnProxyFailure: Boolean,
+    val wifi: EffectiveSlotSignature,
+    val cellular: EffectiveSlotSignature,
+)
+
+internal object AppliedSnapshotHelper {
+
+    fun nodeConnectionFingerprint(n: ProxyNodeConfig): String = buildString {
+        append(n.id).append('|').append(n.protocol.key).append('|')
+            .append(n.host).append(':').append(n.port).append('|')
+            .append(n.username).append(':').append(n.password).append('|')
+            .append(n.udpEnabled).append('|').append(n.uuid).append('|')
+            .append(n.flow).append('|').append(n.encryption).append('|')
+            .append(n.network).append('|').append(n.security).append('|')
+            .append(n.sni).append('|').append(n.fingerprint).append('|')
+            .append(n.publicKey).append('|').append(n.shortId).append('|')
+            .append(n.spiderX).append('|').append(n.alpn).append('|')
+            .append(n.allowInsecure).append('|').append(n.pinSha256).append('|')
+            .append(n.transportHost).append('|').append(n.transportPath).append('|')
+            .append(n.transportMode).append('|').append(n.hy2Obfs).append('|')
+            .append(n.hy2ObfsPassword).append('|').append(n.hy2Ports).append('|')
+            .append(n.hy2UpMbps).append('|').append(n.hy2DownMbps)
+    }
+
+    fun effectiveSignatureForRule(
+        rule: AppRoutingRule,
+        snap: AppliedRuntimeSnapshot,
+        nodeHealth: Map<String, com.dualroute.app.model.ProxyHealthUi> = emptyMap(),
+        activeGroupPrimary: Map<String, String> = emptyMap(),
+    ): EffectivePackageSignature {
+        val nodeMap = snap.nodes.associateBy { it.id }
+        fun expandSig(ref: OutboundRef): EffectiveSlotSignature {
+            if (!snap.proxyFeatureEnabled || ref.type != OutboundType.PROXY) {
+                return EffectiveSlotSignature(OutboundType.DIRECT, emptyList())
+            }
+            val expanded = expandOutboundRef(
+                ref = ref,
+                nodes = snap.nodes,
+                groups = snap.groups,
+                nodeHealth = nodeHealth,
+                activeGroupPrimary = activeGroupPrimary,
+            )
+            val fps = expanded.nodeIds.map { id ->
+                nodeMap[id]?.let(::nodeConnectionFingerprint) ?: "missing:$id"
+            }
+            return EffectiveSlotSignature(expanded.type, fps)
+        }
+        return EffectivePackageSignature(
+            policy = rule.policy,
+            fallbackOnProxyFailure = rule.fallbackOnProxyFailure,
+            wifi = expandSig(rule.wifiOutbound),
+            cellular = expandSig(rule.cellularOutbound),
+        )
+    }
+
+    /**
+     * Computes the exact set of managed packages whose existing connections must be reset when
+     * transitioning from [oldSnap] to [newSnap] (e.g. on user "Restart/Apply").
+     * Captures policy changes, group member/order changes, node host/credential edits,
+     * proxy feature toggling, LAN bypass changes, and per-channel DNS changes.
+     */
+    fun computeAffectedPackagesForReset(
+        oldSnap: AppliedRuntimeSnapshot,
+        newSnap: AppliedRuntimeSnapshot,
+        nodeHealth: Map<String, com.dualroute.app.model.ProxyHealthUi> = emptyMap(),
+        activeGroupPrimary: Map<String, String> = emptyMap(),
+    ): Set<String> {
+        val wifiDnsChanged = oldSnap.wifiDnsMode != newSnap.wifiDnsMode ||
+            oldSnap.wifiCustomDns != newSnap.wifiCustomDns
+        val cellDnsChanged = oldSnap.cellularDnsMode != newSnap.cellularDnsMode ||
+            oldSnap.cellularCustomDns != newSnap.cellularCustomDns
+        val proxyDnsChanged = oldSnap.proxyDnsMode != newSnap.proxyDnsMode ||
+            oldSnap.proxyCustomDns != newSnap.proxyCustomDns
+        val lanBypassChanged = oldSnap.lanBypassEnabled != newSnap.lanBypassEnabled
+
+        val affected = LinkedHashSet<String>()
+        for ((pkg, newRule) in newSnap.rules) {
+            val oldRule = oldSnap.rules[pkg]
+            if (oldRule == null) {
+                affected.add(pkg)
+                continue
+            }
+            val oldSig = effectiveSignatureForRule(oldRule, oldSnap, nodeHealth, activeGroupPrimary)
+            val newSig = effectiveSignatureForRule(newRule, newSnap, nodeHealth, activeGroupPrimary)
+            if (oldSig != newSig) {
+                affected.add(pkg)
+                continue
+            }
+            val usesWifi = newRule.policy == AppNetworkPolicy.WIFI_ONLY ||
+                newRule.policy == AppNetworkPolicy.WIFI_FIRST ||
+                newRule.policy == AppNetworkPolicy.CELLULAR_FIRST
+            val usesCell = newRule.policy == AppNetworkPolicy.CELLULAR_ONLY ||
+                newRule.policy == AppNetworkPolicy.CELLULAR_FIRST ||
+                newRule.policy == AppNetworkPolicy.WIFI_FIRST
+            val usesProxy = newSnap.proxyFeatureEnabled &&
+                (newSig.wifi.type == OutboundType.PROXY || newSig.cellular.type == OutboundType.PROXY)
+
+            if ((wifiDnsChanged && usesWifi) ||
+                (cellDnsChanged && usesCell) ||
+                (proxyDnsChanged && usesProxy) ||
+                (lanBypassChanged && usesWifi)
+            ) {
+                affected.add(pkg)
+            }
+        }
+        return affected
+    }
+
+    /**
+     * Resolves group candidate node IDs strictly from the currently [applied] snapshot so
+     * unapplied pending edits in ProxyNodeStore can never leak into runtime probing.
+     */
+    fun resolveAppliedGroupProbeCandidates(
+        applied: AppliedRuntimeSnapshot,
+        groupId: String,
+        nodeHealth: Map<String, com.dualroute.app.model.ProxyHealthUi>,
+    ): List<String> {
+        if (!applied.proxyFeatureEnabled) return emptyList()
+        val grp = applied.groups.firstOrNull { it.id == groupId } ?: return emptyList()
+        return resolveGroupNodeIds(grp, applied.nodes, nodeHealth, maxAutoNodes = 200)
+    }
+}
+
 internal fun applyPendingRestartMark(state: ServiceUiState, reason: String?): ServiceUiState {
     if (!state.running) return state
     return state.copy(
@@ -342,16 +472,19 @@ class DualRouteVpnService : VpnService() {
             }
             ACTION_PROBE_PROXIES -> {
                 scope.launch {
+                    val hasAppliedProxy = serviceMutex.withLock {
+                        !stoppingOrStopped && appliedSnapshot.proxyFeatureEnabled && appliedSnapshot.nodes.isNotEmpty()
+                    }
+                    if (!hasAppliedProxy) return@launch
                     runCatching { NativeEngine.nativeProbeProxies() }
-                    // After probes finish settling, re-expand any URL_TEST proxy groups with fresh latencies.
+                    // After probes finish settling, re-expand URL_TEST groups strictly within the APPLIED snapshot.
                     delay(4_500)
                     serviceMutex.withLock {
-                        if (!stoppingOrStopped && proxyFeatureEnabled && lastRules.isNotEmpty()) {
-                            val groups = nodeStore.currentGroups()
-                            if (groups.any { it.mode == ProxyGroupMode.URL_TEST }) {
-                                val nodes = nodeStore.currentNodes()
-                                pushUidRulesToNative(lastRules, nodes, groups)
-                            }
+                        val snap = appliedSnapshot
+                        if (!stoppingOrStopped && snap.proxyFeatureEnabled && snap.rules.isNotEmpty() &&
+                            snap.groups.any { it.mode == ProxyGroupMode.URL_TEST }
+                        ) {
+                            pushUidRulesToNative(snap)
                         }
                     }
                 }
@@ -361,16 +494,24 @@ class DualRouteVpnService : VpnService() {
                 val gid = intent.getStringExtra(EXTRA_GROUP_ID).orEmpty()
                 if (gid.isNotBlank()) {
                     scope.launch {
-                        val groups = nodeStore.currentGroups()
-                        val grp = groups.firstOrNull { it.id == gid } ?: return@launch
-                        val nodes = nodeStore.currentNodes()
-                        val candIds = resolveGroupNodeIds(grp, nodes, _uiState.value.stats.nodeHealth, maxAutoNodes = 200)
+                        val candIds = serviceMutex.withLock {
+                            if (stoppingOrStopped) {
+                                emptyList()
+                            } else {
+                                AppliedSnapshotHelper.resolveAppliedGroupProbeCandidates(
+                                    applied = appliedSnapshot,
+                                    groupId = gid,
+                                    nodeHealth = _uiState.value.stats.nodeHealth,
+                                )
+                            }
+                        }
                         if (candIds.isNotEmpty()) {
                             runCatching { NativeEngine.nativeProbeProxyIds(JSONArray(candIds).toString()) }
                             delay(3_500)
                             serviceMutex.withLock {
-                                if (!stoppingOrStopped && proxyFeatureEnabled && lastRules.isNotEmpty()) {
-                                    pushUidRulesToNative(lastRules, nodeStore.currentNodes(), nodeStore.currentGroups())
+                                val snap = appliedSnapshot
+                                if (!stoppingOrStopped && snap.proxyFeatureEnabled && snap.rules.isNotEmpty()) {
+                                    pushUidRulesToNative(snap)
                                 }
                             }
                         }
@@ -481,11 +622,13 @@ class DualRouteVpnService : VpnService() {
                 prev.wifiCustomDns != prepared.wifiCustomDns ||
                 prev.cellularDnsMode != prepared.cellularDnsMode ||
                 prev.cellularCustomDns != prepared.cellularCustomDns
-            val proxyDnsChanged = prev.proxyDnsMode != prepared.proxyDnsMode ||
-                prev.proxyCustomDns != prepared.proxyCustomDns
-            val lanBypassChanged = prev.lanBypassEnabled != prepared.lanBypassEnabled
-            val proxyToggled = prev.proxyFeatureEnabled != prepared.proxyFeatureEnabled
-            val nodesChanged = prev.nodes != prepared.nodes
+
+            val affectedPkgs = AppliedSnapshotHelper.computeAffectedPackagesForReset(
+                oldSnap = prev,
+                newSnap = prepared,
+                nodeHealth = _uiState.value.stats.nodeHealth,
+                activeGroupPrimary = activeGroupPrimary,
+            )
 
             val needsCellular = prepared.rules.values.any { it.policy.needsCellularKeepAlive }
             tracker?.updateCellularKeepAlive(needsCellular)
@@ -495,11 +638,8 @@ class DualRouteVpnService : VpnService() {
             pushUidRulesToNative(prepared)
             commitAppliedSnapshot(prepared.copy(managedPackages = prev.managedPackages))
 
-            val globalConfigChanged = userRestart && (dnsChanged || proxyDnsChanged || lanBypassChanged || proxyToggled || nodesChanged)
-            for ((pkg, newRule) in prepared.rules) {
-                if (globalConfigChanged || prev.rules[pkg] != newRule || (proxyToggled && newRule.hasProxyOutbound)) {
-                    resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
-                }
+            for (pkg in affectedPkgs) {
+                resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
             }
 
             _uiState.value = _uiState.value.copy(
@@ -995,16 +1135,18 @@ class DualRouteVpnService : VpnService() {
             delay(2_000)
             if (stoppingOrStopped) return@launch
             tracker?.probePublicExitIps()
-            if (proxyFeatureEnabled) {
+            val shouldProbe = serviceMutex.withLock {
+                !stoppingOrStopped && appliedSnapshot.proxyFeatureEnabled && appliedSnapshot.nodes.isNotEmpty()
+            }
+            if (shouldProbe) {
                 runCatching { NativeEngine.nativeProbeProxies() }
                 delay(4_500)
                 serviceMutex.withLock {
-                    if (!stoppingOrStopped && proxyFeatureEnabled && lastRules.isNotEmpty()) {
-                        val groups = nodeStore.currentGroups()
-                        if (groups.any { it.mode == ProxyGroupMode.URL_TEST }) {
-                            val nodes = nodeStore.currentNodes()
-                            pushUidRulesToNative(lastRules, nodes, groups)
-                        }
+                    val snap = appliedSnapshot
+                    if (!stoppingOrStopped && snap.proxyFeatureEnabled && snap.rules.isNotEmpty() &&
+                        snap.groups.any { it.mode == ProxyGroupMode.URL_TEST }
+                    ) {
+                        pushUidRulesToNative(snap)
                     }
                 }
             }
@@ -1018,7 +1160,8 @@ class DualRouteVpnService : VpnService() {
         urlTestJob = scope.launch {
             while (isActive) {
                 delay(30_000)
-                if (stoppingOrStopped || !proxyFeatureEnabled || lastRules.isEmpty()) continue
+                val snap = serviceMutex.withLock { appliedSnapshot }
+                if (stoppingOrStopped || !snap.proxyFeatureEnabled || snap.rules.isEmpty()) continue
                 val curStats = _uiState.value.stats
                 val totalBytes = curStats.wifiBytes + curStats.cellularBytes
                 val now = System.currentTimeMillis()
@@ -1026,8 +1169,7 @@ class DualRouteVpnService : VpnService() {
                     lastObservedTrafficBytes = totalBytes
                     lastTrafficActiveMs = now
                 }
-                val groups = nodeStore.currentGroups()
-                val minIntervalSec = groups
+                val minIntervalSec = snap.groups
                     .filter { it.mode == ProxyGroupMode.URL_TEST && it.intervalSec > 0 }
                     .minOfOrNull { it.intervalSec }
                     ?: continue
@@ -1038,10 +1180,11 @@ class DualRouteVpnService : VpnService() {
                 runCatching { NativeEngine.nativeProbeProxies() }
                 delay(4_500)
                 serviceMutex.withLock {
-                    if (!stoppingOrStopped && proxyFeatureEnabled && lastRules.isNotEmpty()) {
-                        val freshGroups = nodeStore.currentGroups()
-                        val nodes = nodeStore.currentNodes()
-                        pushUidRulesToNative(lastRules, nodes, freshGroups)
+                    val curSnap = appliedSnapshot
+                    if (!stoppingOrStopped && curSnap.proxyFeatureEnabled && curSnap.rules.isNotEmpty() &&
+                        curSnap.groups.any { it.mode == ProxyGroupMode.URL_TEST }
+                    ) {
+                        pushUidRulesToNative(curSnap)
                     }
                 }
             }
