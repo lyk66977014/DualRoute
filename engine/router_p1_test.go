@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -612,12 +615,28 @@ func TestP1_UidRuleGenCancelsInFlightDialsAndClosesLateReturns(t *testing.T) {
 		})
 	}
 
-	// Timing 2 (Proxy DNS over TCP): verify exchangeDnsOverProxyTCP closes a late-returning socket
-	// with zero bytes written when BLOCK_ALL cancels dialCtx during DialTCP.
+	// Timing 2 (Proxy DNS over TCP): verify exchangeDnsOverProxyTCPTracked registers the socket
+	// against UID RuleGen BEFORE writing the first DNS frame and covers:
+	//   (a) dial returns late after rule update -> TrackConnIfCurrent closes socket immediately, 0 writes;
+	//   (b) dial already succeeded & socket registered, paused before first DNS frame write ->
+	//       UpdatePoliciesJSON synchronously closes socket before returning, 0 writes on old outbound,
+	//       new request uses new rule, unrelated UID stays completely undisturbed.
 	t.Run("InFlightDialAndLateReturn_ProxyDNS", func(t *testing.T) {
 		r := NewRouter()
 		r.UpdateNetworks(dualReadyNetworks())
 		r.UpdatePoliciesJSON(makeEnv(PolicyWifiOnly))
+
+		// Unrelated UID active connection & in-flight dial.
+		unrelPol, unrelDec := r.DecideForFlow(unrelatedUID, net.ParseIP("8.8.8.8"), 443, false)
+		uClient, uPeer := net.Pipe()
+		defer uPeer.Close()
+		unrelConn := &trackingPipeConn{Conn: uClient}
+		defer unrelConn.Close()
+		unrelConnID, tracked := r.TrackConnIfCurrent(1, unrelatedUID, unrelDec, unrelPol, "TCP", "8.8.8.8:443", unrelConn)
+		if !tracked {
+			t.Fatalf("expected unrelated UID connection to track")
+		}
+		defer r.UntrackConn(unrelConnID)
 
 		pol, dec := r.DecideForFlow(targetUID, net.ParseIP("198.18.0.2"), 53, false)
 		dialStarted := make(chan struct{})
@@ -638,7 +657,7 @@ func TestP1_UidRuleGenCancelsInFlightDialsAndClosesLateReturns(t *testing.T) {
 				done <- nil
 				return
 			}
-			_, err := exchangeDnsOverProxyTCP(dialCtx, lateOutbound, nil, "1.1.1.1", []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+			_, err := exchangeDnsOverProxyTCPTracked(dialCtx, r, 1, targetUID, pol, dec, lateOutbound, nil, "1.1.1.1", []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}, nil)
 			r.EndFlowDial(dialID)
 			done <- err
 		}()
@@ -647,8 +666,8 @@ func TestP1_UidRuleGenCancelsInFlightDialsAndClosesLateReturns(t *testing.T) {
 		r.UpdatePoliciesJSON(makeEnv(PolicyBlockAll))
 
 		err := <-done
-		if err == nil {
-			t.Fatalf("expected exchangeDnsOverProxyTCP to fail after BLOCK_ALL cancellation")
+		if !errors.Is(err, ErrDnsFlowStale) {
+			t.Fatalf("expected ErrDnsFlowStale after late dial, got %v", err)
 		}
 		if !lateConn.closed.Load() {
 			t.Fatalf("late proxy DNS TCP socket was NOT closed")
@@ -656,7 +675,441 @@ func TestP1_UidRuleGenCancelsInFlightDialsAndClosesLateReturns(t *testing.T) {
 		if lateConn.writes.Load() != 0 {
 			t.Fatalf("late proxy DNS TCP socket received %d writes after BLOCK_ALL", lateConn.writes.Load())
 		}
+		if unrelConn.closed.Load() {
+			t.Fatalf("unrelated UID active connection was unexpectedly closed")
+		}
+		// New request for targetUID MUST follow new rule (BLOCK_ALL).
+		_, newDec := r.DecideForFlow(targetUID, net.ParseIP("198.18.0.2"), 53, false)
+		if newDec.Allow {
+			t.Fatalf("expected new DNS request for targetUID to follow BLOCK_ALL, got %+v", newDec)
+		}
 	})
+
+	t.Run("DialSucceededBeforeFirstDnsFrameWrite_ProxyDNS", func(t *testing.T) {
+		r := NewRouter()
+		r.UpdateNetworks(dualReadyNetworks())
+
+		makeProxyDnsEnv := func(targetPolicy int, targetNodeID string) string {
+			wifiRef := OutboundRef{Type: OutboundTypeDirect}
+			if targetNodeID != "" {
+				wifiRef = OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{targetNodeID}}
+			}
+			env := PoliciesEnvelope{
+				LanBypass:           false,
+				ProxyFeatureEnabled: true,
+				ProxyDns:            []string{"1.1.1.1"},
+				ProxyNodes: []ProxyNodeConfig{
+					{ID: "old-p", Protocol: "socks5", Host: "127.0.0.1", Port: 19001},
+					{ID: "new-p", Protocol: "socks5", Host: "127.0.0.1", Port: 19002},
+				},
+				Rules: map[string]AppPolicyRule{
+					"10050": {
+						Policy:           targetPolicy,
+						WifiOutbound:     wifiRef,
+						CellularOutbound: OutboundRef{Type: OutboundTypeDirect},
+					},
+					"10099": {
+						Policy:           PolicyWifiOnly,
+						WifiOutbound:     OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"old-p"}},
+						CellularOutbound: OutboundRef{Type: OutboundTypeDirect},
+					},
+				},
+			}
+			b, _ := json.Marshal(env)
+			return string(b)
+		}
+
+		r.UpdatePoliciesJSON(makeProxyDnsEnv(PolicyWifiOnly, "old-p"))
+
+		// Unrelated UID 10099 has an active tracked proxy DNS socket that must stay open.
+		uPol, uDec := r.DecideForFlow(unrelatedUID, net.ParseIP("198.18.0.2"), 53, false)
+		uRaw, uPeer := net.Pipe()
+		defer uPeer.Close()
+		uConn := &trackingPipeConn{Conn: uRaw}
+		defer uConn.Close()
+		uConnID, tracked := r.TrackConnIfCurrent(1, unrelatedUID, uDec, uPol, "DNS", "1.1.1.1:53", uConn)
+		if !tracked {
+			t.Fatalf("expected unrelated UID proxy DNS conn to track")
+		}
+		defer r.UntrackConn(uConnID)
+
+		// Target UID 10050 gets old proxy DNS decision (node:old-p).
+		pol, dec := r.DecideForFlow(targetUID, net.ParseIP("198.18.0.2"), 53, false)
+		if !dec.Allow || dec.DnsMode != DnsOverProxy || dec.OutboundID != "node:old-p" {
+			t.Fatalf("expected initial proxy DNS decision on node:old-p, got %+v", dec)
+		}
+
+		oldRaw, oldPeer := net.Pipe()
+		defer oldPeer.Close()
+		oldConn := &trackingPipeConn{Conn: oldRaw}
+		oldOutbound := &mockImmediateDialOutbound{id: "node:old-p", conn: oldConn}
+
+		registeredBeforeWrite := make(chan struct{})
+		releaseBeforeWrite := make(chan struct{})
+		done := make(chan error, 1)
+
+		go func() {
+			dialCtx, dialID, ok := r.BeginFlowDial(context.Background(), targetUID, pol, dec, "DNS", "1.1.1.1:53")
+			if !ok {
+				done <- errors.New("BeginFlowDial failed unexpectedly")
+				return
+			}
+			_, err := exchangeDnsOverProxyTCPTracked(
+				dialCtx, r, 1, targetUID, pol, dec, oldOutbound, nil, "1.1.1.1",
+				[]byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+				func() {
+					close(registeredBeforeWrite)
+					<-releaseBeforeWrite
+				},
+			)
+			r.EndFlowDial(dialID)
+			done <- err
+		}()
+
+		// Wait until DialTCP succeeded AND TrackConnIfCurrent registered oldConn, BEFORE first DNS frame write.
+		<-registeredBeforeWrite
+
+		// Apply new rule for targetUID (switch from node:old-p -> node:new-p, same allowlist!).
+		r.UpdatePoliciesJSON(makeProxyDnsEnv(PolicyWifiOnly, "new-p"))
+
+		// Synchronously after UpdatePoliciesJSON returns, oldConn MUST ALREADY be closed!
+		if !oldConn.closed.Load() {
+			t.Fatalf("registered proxy DNS socket was NOT closed synchronously by UpdatePoliciesJSON")
+		}
+
+		close(releaseBeforeWrite)
+		err := <-done
+		if !errors.Is(err, ErrDnsFlowStale) {
+			t.Fatalf("expected ErrDnsFlowStale when rule changed before first DNS frame write, got %v", err)
+		}
+		if oldConn.writes.Load() != 0 {
+			t.Fatalf("old proxy DNS outbound received %d writes after rule switch!", oldConn.writes.Load())
+		}
+
+		// Verify a new DNS request for targetUID immediately uses the NEW rule (node:new-p) and succeeds!
+		newPol, newDec := r.DecideForFlow(targetUID, net.ParseIP("198.18.0.2"), 53, false)
+		if !newDec.Allow || newDec.OutboundID != "node:new-p" || newDec.RuleGen == dec.RuleGen {
+			t.Fatalf("expected new DNS request to use node:new-p with bumped RuleGen, got %+v", newDec)
+		}
+		newClient, newServer := net.Pipe()
+		defer newServer.Close()
+		newConn := &trackingPipeConn{Conn: newClient}
+		go func() {
+			// Echo minimal RFC 1035 TCP DNS response back on newServer.
+			var hdr [2]byte
+			if _, rerr := newServer.Read(hdr[:]); rerr != nil {
+				return
+			}
+			qlen := int(binary.BigEndian.Uint16(hdr[:]))
+			qbuf := make([]byte, qlen)
+			_, _ = newServer.Read(qbuf)
+			resp := make([]byte, 2+12)
+			binary.BigEndian.PutUint16(resp[:2], 12)
+			copy(resp[2:], qbuf[:12])
+			_, _ = newServer.Write(resp)
+		}()
+		newOutbound := &mockImmediateDialOutbound{id: "node:new-p", conn: newConn}
+		newDialCtx, newDialID, ok := r.BeginFlowDial(context.Background(), targetUID, newPol, newDec, "DNS", "1.1.1.1:53")
+		if !ok {
+			t.Fatalf("expected new DNS request BeginFlowDial to succeed")
+		}
+		resp, nerr := exchangeDnsOverProxyTCPTracked(newDialCtx, r, 1, targetUID, newPol, newDec, newOutbound, nil, "1.1.1.1", []byte{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}, nil)
+		r.EndFlowDial(newDialID)
+		if nerr != nil || len(resp) != 12 {
+			t.Fatalf("expected new DNS request on node:new-p to succeed, got respLen=%d err=%v", len(resp), nerr)
+		}
+		if newConn.writes.Load() != 1 {
+			t.Fatalf("expected 1 DNS frame write on new outbound, got %d", newConn.writes.Load())
+		}
+
+		// Verify unrelated UID 10099 stayed completely undisturbed!
+		if uConn.closed.Load() {
+			t.Fatalf("unrelated UID proxy DNS socket was unexpectedly closed")
+		}
+	})
+}
+
+type mockImmediateDialOutbound struct {
+	id   string
+	conn net.Conn
+}
+
+func (m *mockImmediateDialOutbound) ID() string                                { return m.id }
+func (m *mockImmediateDialOutbound) Protocol() string                          { return "mock" }
+func (m *mockImmediateDialOutbound) SupportsUDP() bool                         { return false }
+func (m *mockImmediateDialOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
+func (m *mockImmediateDialOutbound) Close() error                              { return nil }
+func (m *mockImmediateDialOutbound) DialTCP(context.Context, PhysicalDialer, TargetAddr) (net.Conn, error) {
+	return m.conn, nil
+}
+func (m *mockImmediateDialOutbound) DialUDP(context.Context, PhysicalDialer, TargetAddr) (net.Conn, error) {
+	return nil, ErrUdpUnsupported
+}
+
+type dialLayerRecord struct {
+	OutboundID string
+	PhysKind   NetKind
+	PhysHandle uint64
+	Network    string
+	Addr       string
+}
+
+type recordingPhysicalDialer struct {
+	kind    NetKind
+	netInfo PhysicalNet
+	bindErr error
+	mu      *sync.Mutex
+	records *[]dialLayerRecord
+}
+
+func (d *recordingPhysicalDialer) NetKind() NetKind     { return d.kind }
+func (d *recordingPhysicalDialer) NetHandle() uint64    { return d.netInfo.Handle }
+func (d *recordingPhysicalDialer) DnsServers() []string { return d.netInfo.Dns }
+func (d *recordingPhysicalDialer) HasV4() bool          { return d.netInfo.HasV4 }
+func (d *recordingPhysicalDialer) HasV6() bool          { return d.netInfo.HasV6 }
+func (d *recordingPhysicalDialer) DialContext(_ context.Context, network, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	*d.records = append(*d.records, dialLayerRecord{
+		OutboundID: OutboundIDDirect,
+		PhysKind:   d.kind,
+		PhysHandle: d.netInfo.Handle,
+		Network:    network,
+		Addr:       addr,
+	})
+	d.mu.Unlock()
+	if d.bindErr != nil {
+		return nil, d.bindErr
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+func (d *recordingPhysicalDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
+	return nil, errors.New("unused in test")
+}
+func (d *recordingPhysicalDialer) ResolveIP(context.Context, string, bool) ([]net.IP, error) {
+	return []net.IP{net.ParseIP("1.1.1.1")}, nil
+}
+
+type recordingProxyOutbound struct {
+	id         string
+	proxyAddr  string
+	mu         *sync.Mutex
+	proxyDials *[]dialLayerRecord
+}
+
+func (p *recordingProxyOutbound) ID() string                                { return p.id }
+func (p *recordingProxyOutbound) Protocol() string                          { return "mock-proxy" }
+func (p *recordingProxyOutbound) SupportsUDP() bool                         { return true }
+func (p *recordingProxyOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
+func (p *recordingProxyOutbound) Close() error                              { return nil }
+func (p *recordingProxyOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, target TargetAddr) (net.Conn, error) {
+	p.mu.Lock()
+	*p.proxyDials = append(*p.proxyDials, dialLayerRecord{
+		OutboundID: p.id,
+		PhysKind:   phys.NetKind(),
+		PhysHandle: phys.NetHandle(),
+		Network:    "tcp4",
+		Addr:       target.AddrString(),
+	})
+	p.mu.Unlock()
+	// Delegate underlying proxy server connection strictly through the injected PhysicalDialer.
+	return phys.DialContext(ctx, "tcp4", p.proxyAddr)
+}
+func (p *recordingProxyOutbound) DialUDP(ctx context.Context, phys PhysicalDialer, target TargetAddr) (net.Conn, error) {
+	return p.DialTCP(ctx, phys, target)
+}
+
+// Dual-network decision + dial-layer acceptance matrix:
+// - Simultaneously ready Cellular (2002) and Wi-Fi (1001)
+// - Same UID toggled back and forth between CELLULAR_FIRST and WIFI_FIRST (DIRECT / PROXY per NIC)
+// - Verifies exact NetHandle, NetKind, and OutboundID delivered to the dial layer
+// - Verifies authorized fallback when Cellular is not ready, bind-network failure isolation,
+//   and zero same-NIC silent direct downgrade when Wi-Fi proxy is unavailable.
+func TestP1_DualNetworkOutboundAndPhysicalDialerMatrix(t *testing.T) {
+	const testUID = 10080
+	const wifiHandle uint64 = 1001
+	const cellHandle uint64 = 2002
+
+	r := NewRouter()
+	r.UpdateNetworks(dualReadyNetworks())
+
+	var recMu sync.Mutex
+	var physRecords []dialLayerRecord
+	var proxyRecords []dialLayerRecord
+
+	injectMockProxies := func() {
+		r.mu.Lock()
+		r.outbounds["node:wifi-p1"] = &recordingProxyOutbound{
+			id: "node:wifi-p1", proxyAddr: "203.0.113.10:443", mu: &recMu, proxyDials: &proxyRecords,
+		}
+		r.outboundGens["node:wifi-p1"] = 101
+		r.outbounds["node:cell-p1"] = &recordingProxyOutbound{
+			id: "node:cell-p1", proxyAddr: "203.0.113.20:443", mu: &recMu, proxyDials: &proxyRecords,
+		}
+		r.outboundGens["node:cell-p1"] = 102
+		r.mu.Unlock()
+	}
+
+	applyRule := func(policy int, wifiRef, cellRef OutboundRef, fallbackOnProxyFailure bool, includeProxyNodes bool) {
+		nodes := []ProxyNodeConfig{}
+		if includeProxyNodes {
+			nodes = []ProxyNodeConfig{
+				{ID: "wifi-p1", Protocol: "socks5", Host: "203.0.113.10", Port: 443},
+				{ID: "cell-p1", Protocol: "socks5", Host: "203.0.113.20", Port: 443},
+			}
+		}
+		env := PoliciesEnvelope{
+			LanBypass:           false,
+			ProxyFeatureEnabled: true,
+			ProxyDns:            []string{"1.1.1.1"},
+			ProxyNodes:          nodes,
+			Rules: map[string]AppPolicyRule{
+				"10080": {
+					Policy:                 policy,
+					WifiOutbound:           wifiRef,
+					CellularOutbound:       cellRef,
+					FallbackOnProxyFailure: &fallbackOnProxyFailure,
+				},
+			},
+		}
+		b, _ := json.Marshal(env)
+		r.UpdatePoliciesJSON(string(b))
+		if includeProxyNodes {
+			injectMockProxies()
+		}
+	}
+
+	dialFlow := func(bindErrByHandle map[uint64]error) (RouteDecision, string, uint64, error) {
+		target := TargetAddr{IP: net.ParseIP("1.1.1.1"), Port: 443, IsV6: false}
+		pol, dec := r.DecideForFlow(testUID, target.IP, int(target.Port), false)
+		if !dec.Allow {
+			return dec, "", 0, errors.New("denied:" + dec.Reason)
+		}
+		ob, ok := r.ResolveFlowOutbound("TCP", testUID, pol, dec, target.AddrString())
+		if !ok {
+			return dec, "", 0, errors.New("outbound_resolve_denied")
+		}
+		phys := &recordingPhysicalDialer{
+			kind:    dec.Kind,
+			netInfo: dec.PhysNet,
+			bindErr: bindErrByHandle[dec.PhysNet.Handle],
+			mu:      &recMu,
+			records: &physRecords,
+		}
+		dialCtx, dialID, ok := r.BeginFlowDial(context.Background(), testUID, pol, dec, "TCP", target.AddrString())
+		if !ok {
+			return dec, ob.ID(), phys.NetHandle(), errors.New("begin_dial_denied")
+		}
+		conn, err := ob.DialTCP(dialCtx, phys, target)
+		r.EndFlowDial(dialID)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return dec, ob.ID(), phys.NetHandle(), err
+	}
+
+	wifiProxy := OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"wifi-p1"}}
+	cellProxy := OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"cell-p1"}}
+	directRef := OutboundRef{Type: OutboundTypeDirect}
+
+	// 1. Toggle same UID back-and-forth: CELLULAR_FIRST (cell=DIRECT) <-> WIFI_FIRST (wifi=PROXY) <-> CELLULAR_FIRST <-> WIFI_FIRST (wifi=DIRECT).
+	applyRule(PolicyCellularFirst, wifiProxy, directRef, true, true)
+	_, obID, handle, err := dialFlow(nil)
+	if err != nil || obID != OutboundIDDirect || handle != cellHandle {
+		t.Fatalf("Round 1 (CELLULAR_FIRST, cell=DIRECT): expected direct on cell=%d, got ob=%s handle=%d err=%v", cellHandle, obID, handle, err)
+	}
+
+	applyRule(PolicyWifiFirst, wifiProxy, directRef, true, true)
+	_, obID, handle, err = dialFlow(nil)
+	if err != nil || obID != "node:wifi-p1" || handle != wifiHandle {
+		t.Fatalf("Round 2 (WIFI_FIRST, wifi=PROXY): expected node:wifi-p1 on wifi=%d, got ob=%s handle=%d err=%v", wifiHandle, obID, handle, err)
+	}
+	if len(proxyRecords) == 0 || proxyRecords[len(proxyRecords)-1].PhysHandle != wifiHandle || proxyRecords[len(proxyRecords)-1].OutboundID != "node:wifi-p1" {
+		t.Fatalf("Round 2: proxy outbound did not dial through wifi handle %d: %+v", wifiHandle, proxyRecords)
+	}
+
+	applyRule(PolicyCellularFirst, wifiProxy, directRef, true, true)
+	_, obID, handle, err = dialFlow(nil)
+	if err != nil || obID != OutboundIDDirect || handle != cellHandle {
+		t.Fatalf("Round 3 (back to CELLULAR_FIRST): expected direct on cell=%d, got ob=%s handle=%d err=%v", cellHandle, obID, handle, err)
+	}
+
+	applyRule(PolicyWifiFirst, directRef, cellProxy, true, true)
+	_, obID, handle, err = dialFlow(nil)
+	if err != nil || obID != OutboundIDDirect || handle != wifiHandle {
+		t.Fatalf("Round 4 (WIFI_FIRST, wifi=DIRECT): expected direct on wifi=%d, got ob=%s handle=%d err=%v", wifiHandle, obID, handle, err)
+	}
+
+	// 2. Cellular NOT ready -> CELLULAR_FIRST falls back to Wi-Fi with Wi-Fi's configured PROXY outbound (not direct!);
+	//    CELLULAR_ONLY is strictly denied with zero dials.
+	wifiOnlyNet := dualReadyNetworks()
+	wifiOnlyNet.Cellular = PhysicalNet{}
+	r.UpdateNetworks(wifiOnlyNet)
+
+	applyRule(PolicyCellularFirst, wifiProxy, directRef, true, true)
+	_, obID, handle, err = dialFlow(nil)
+	if err != nil || obID != "node:wifi-p1" || handle != wifiHandle {
+		t.Fatalf("Cellular unavailable fallback (CELLULAR_FIRST): expected node:wifi-p1 on wifi=%d, got ob=%s handle=%d err=%v", wifiHandle, obID, handle, err)
+	}
+
+	beforeCount := len(physRecords)
+	applyRule(PolicyCellularOnly, wifiProxy, directRef, true, true)
+	dec, _, _, err := dialFlow(nil)
+	if dec.Allow || err == nil || len(physRecords) != beforeCount {
+		t.Fatalf("Cellular unavailable (CELLULAR_ONLY): expected strict deny with 0 dials, got allow=%v err=%v", dec.Allow, err)
+	}
+
+	// 3. Bind-network failure on Cellular: must return bind error and NEVER silently dial Wi-Fi handle!
+	r.UpdateNetworks(dualReadyNetworks())
+	applyRule(PolicyCellularFirst, wifiProxy, directRef, true, true)
+	bindErr := errors.New("android_setsocknetwork failed: EPERM")
+	startIdx := len(physRecords)
+	_, obID, handle, err = dialFlow(map[uint64]error{cellHandle: bindErr})
+	if !errors.Is(err, bindErr) || handle != cellHandle || obID != OutboundIDDirect {
+		t.Fatalf("Bind failure test: expected bindErr on cell=%d, got ob=%s handle=%d err=%v", cellHandle, obID, handle, err)
+	}
+	for _, rec := range physRecords[startIdx:] {
+		if rec.PhysHandle == wifiHandle {
+			t.Fatalf("Bind failure on cellular leaked a dial onto Wi-Fi handle %d: %+v", wifiHandle, rec)
+		}
+	}
+
+	// 4. Wi-Fi proxy unavailable -> NEVER silently downgrade to Wi-Fi DIRECT!
+	//    4a) WIFI_FIRST with fallbackOnProxyFailure=false & proxy UNHEALTHY -> strict DENY (0 Wi-Fi direct dials).
+	r.health.mu.Lock()
+	r.health.getOrCreateLocked(PathHealthKey{Kind: KindWifi, NodeID: "wifi-p1"}).state = HealthUnhealthy
+	r.health.mu.Unlock()
+	if r.health.IsHealthy(KindWifi, "wifi-p1") {
+		t.Fatalf("expected wifi-p1 to be UNHEALTHY")
+	}
+	applyRule(PolicyWifiFirst, wifiProxy, directRef, false, true)
+	startIdx = len(physRecords)
+	dec, _, _, err = dialFlow(nil)
+	if dec.Allow || err == nil || len(physRecords) != startIdx {
+		t.Fatalf("Wi-Fi proxy unavailable (fallback=false): expected strict deny with 0 dials, got dec=%+v err=%v", dec, err)
+	}
+
+	//    4b) WIFI_FIRST with fallbackOnProxyFailure=true & Cellular ready -> authorized fallback to Cellular DIRECT ONLY (0 Wi-Fi direct dials!).
+	applyRule(PolicyWifiFirst, wifiProxy, directRef, true, true)
+	startIdx = len(physRecords)
+	dec, obID, handle, err = dialFlow(nil)
+	if err != nil || !dec.Allow || handle != cellHandle || obID != OutboundIDDirect {
+		t.Fatalf("Wi-Fi proxy unavailable (fallback=true, cell ready): expected fallback to cell=%d direct, got ob=%s handle=%d err=%v", cellHandle, obID, handle, err)
+	}
+	for _, rec := range physRecords[startIdx:] {
+		if rec.PhysHandle == wifiHandle {
+			t.Fatalf("Wi-Fi proxy unavailable illegally downgraded to Wi-Fi handle %d: %+v", wifiHandle, rec)
+		}
+	}
+
+	//    4c) WIFI_FIRST with fallbackOnProxyFailure=true & Cellular NOT ready & Wi-Fi proxy unavailable -> strict DENY (0 Wi-Fi direct dials!).
+	r.UpdateNetworks(wifiOnlyNet)
+	startIdx = len(physRecords)
+	dec, _, _, err = dialFlow(nil)
+	if dec.Allow || err == nil || len(physRecords) != startIdx {
+		t.Fatalf("Wi-Fi proxy unavailable + no cellular: expected strict deny (never Wi-Fi DIRECT), got dec=%+v err=%v", dec, err)
+	}
 }
 
 type mockBlockingLateDialOutbound struct {

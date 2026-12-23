@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,10 @@ import (
 )
 
 const proxyDnsMaxTTL uint32 = 30
+
+// ErrDnsFlowStale is returned when a proxy DNS connection is rejected or closed because the
+// UID's rule generation changed before the first DNS frame was written or before completion.
+var ErrDnsFlowStale = errors.New("proxy dns flow stale: uid rule generation changed")
 
 // exchangeDnsOverProxyTCP forwards a single DNS query via RFC 1035 TCP framing
 // through the selected proxy outbound so queries never leak to domestic Wi-Fi DNS.
@@ -21,11 +26,31 @@ func exchangeDnsOverProxyTCP(
 	dnsServerIP string,
 	query []byte,
 ) ([]byte, error) {
+	return exchangeDnsOverProxyTCPTracked(ctx, nil, 0, 0, 0, RouteDecision{}, ob, phys, dnsServerIP, query, nil)
+}
+
+// exchangeDnsOverProxyTCPTracked runs RFC 1035 TCP DNS forwarding with the exact same per-UID
+// RuleGen connection tracking used by TCP/UDP flows: the upstream socket is registered via
+// Router.TrackConnIfCurrent BEFORE writing the first DNS frame so any concurrent rule update
+// synchronously closes the socket before returning and guarantees zero writes from stale RuleGens.
+func exchangeDnsOverProxyTCPTracked(
+	ctx context.Context,
+	r *Router,
+	stackID uint64,
+	uid, policy int,
+	dec RouteDecision,
+	ob Outbound,
+	phys PhysicalDialer,
+	dnsServerIP string,
+	query []byte,
+	beforeFirstWrite func(),
+) ([]byte, error) {
 	ip := net.ParseIP(dnsServerIP)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid proxy dns server IP: %s", dnsServerIP)
 	}
 	isV6 := ip.To4() == nil
+	dnsTarget := net.JoinHostPort(dnsServerIP, "53")
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -35,15 +60,30 @@ func exchangeDnsOverProxyTCP(
 	}
 	defer conn.Close()
 
-	// If dctx was cancelled while DialTCP was racing to return a late connection,
-	// abort immediately before writing any DNS query bytes onto the socket.
-	if err := dctx.Err(); err != nil {
+	// Synchronously register conn under r.connMu against (uid, dec.RuleGen) BEFORE writing the
+	// first DNS frame. If DialTCP raced and returned late after a rule switch, TrackConnIfCurrent
+	// closes conn immediately and refuses tracking. If a rule switch lands after registration,
+	// UpdatePoliciesJSON / ResetByUID / CloseConnsForStack synchronously closes conn before returning.
+	if r != nil {
+		connID, tracked := r.TrackConnIfCurrent(stackID, uid, dec, policy, "DNS", dnsTarget, conn)
+		if !tracked {
+			return nil, ErrDnsFlowStale
+		}
+		defer r.UntrackConn(connID)
+	} else if err := dctx.Err(); err != nil {
 		return nil, err
 	}
-	stopCancel := context.AfterFunc(dctx, func() {
-		_ = conn.Close()
-	})
-	defer stopCancel()
+
+	if beforeFirstWrite != nil {
+		beforeFirstWrite()
+	}
+
+	if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+		r.blockedFlows.Add(1)
+		r.recordUidBlocked(uid)
+		r.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_pre_write")
+		return nil, ErrDnsFlowStale
+	}
 
 	if dl, ok := dctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
@@ -53,11 +93,17 @@ func exchangeDnsOverProxyTCP(
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))
 	copy(frame[2:], query)
 	if _, err := conn.Write(frame); err != nil {
+		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+			return nil, ErrDnsFlowStale
+		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy write: %w", err))
 	}
 
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+			return nil, ErrDnsFlowStale
+		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy length read: %w", err))
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
@@ -66,7 +112,13 @@ func exchangeDnsOverProxyTCP(
 	}
 	resp := make([]byte, respLen)
 	if _, err := io.ReadFull(conn, resp); err != nil {
+		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+			return nil, ErrDnsFlowStale
+		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy body read: %w", err))
+	}
+	if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+		return nil, ErrDnsFlowStale
 	}
 
 	return clampDnsResponseTTL(resp, proxyDnsMaxTTL), nil

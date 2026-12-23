@@ -556,11 +556,14 @@ func (ts *TunStack) handleUDP(
 			return
 		}
 		t0 := time.Now()
-		resp, derr := exchangeDnsOverProxyTCP(dialCtx, outbound, phys, dec.DnsServer, buf[:n])
+		resp, derr := exchangeDnsOverProxyTCPTracked(dialCtx, ts.router, ts.stackID, uid, policy, dec, outbound, phys, dec.DnsServer, buf[:n], nil)
 		ts.router.EndFlowDial(dialID)
 		dnsBufPool.Put(bp)
 		rtt := time.Since(t0).Milliseconds()
 		if derr != nil {
+			if errors.Is(derr, ErrDnsFlowStale) {
+				return
+			}
 			if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
 				ts.router.blockedFlows.Add(1)
 				ts.router.recordUidBlocked(uid)
