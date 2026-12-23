@@ -132,6 +132,7 @@ type RouteDecision struct {
 
 type TrackedConn struct {
 	ID         uint64
+	StackID    uint64
 	UID        int
 	Handle     uint64
 	Kind       NetKind
@@ -809,11 +810,16 @@ func (d RouteDecision) exitLabel() string {
 }
 
 func (r *Router) TrackConn(uid int, dec RouteDecision, policy int, closer io.Closer) uint64 {
+	return r.TrackConnForStack(0, uid, dec, policy, closer)
+}
+
+func (r *Router) TrackConnForStack(stackID uint64, uid int, dec RouteDecision, policy int, closer io.Closer) uint64 {
 	r.connMu.Lock()
 	r.nextConnID++
 	id := r.nextConnID
 	r.conns[id] = &TrackedConn{
 		ID:         id,
+		StackID:    stackID,
 		UID:        uid,
 		Handle:     dec.Handle,
 		Kind:       dec.Kind,
@@ -825,6 +831,43 @@ func (r *Router) TrackConn(uid int, dec RouteDecision, policy int, closer io.Clo
 	}
 	r.connMu.Unlock()
 	return id
+}
+
+// CloseConnsForStack closes only active/idle connections owned by the specified TunStack
+// instance so handover tears down the superseded stack's sockets and unblocks relay goroutines
+// without interrupting connections already established on the replacement TunStack.
+func (r *Router) CloseConnsForStack(stackID uint64) int {
+	if stackID == 0 {
+		return 0
+	}
+	var toClose []io.Closer
+	r.connMu.Lock()
+	for id, tc := range r.conns {
+		if tc.StackID == stackID {
+			toClose = append(toClose, tc.Closer)
+			delete(r.conns, id)
+		}
+	}
+	r.connMu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	if len(toClose) > 0 {
+		logInfo(fmt.Sprintf("Closed %d connections owned by superseded stack=%d", len(toClose), stackID))
+	}
+	return len(toClose)
+}
+
+func (r *Router) TrackedConnCountForStack(stackID uint64) int {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	n := 0
+	for _, tc := range r.conns {
+		if tc.StackID == stackID {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *Router) UntrackConn(id uint64) {

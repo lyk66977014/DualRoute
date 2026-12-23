@@ -330,6 +330,14 @@ private enum class AppFilterMode(val labelZh: String) {
     BLOCK("禁止"),
 }
 
+private data class RestartBannerState(
+    val running: Boolean = false,
+    val pending: Boolean = false,
+    val reason: String? = null,
+    val appliedManagedPackages: Set<String> = emptySet(),
+    val isSystemLockdownEnabled: Boolean = false,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DualRouteApp(
@@ -350,9 +358,24 @@ private fun DualRouteApp(
     val storeHealth by nodeStore.storeHealthFlow.collectAsState()
     val restartBanner by remember {
         DualRouteVpnService.uiState
-            .map { Triple(it.running, it.pendingConfigRestart, it.pendingConfigRestartReason) }
+            .map {
+                RestartBannerState(
+                    running = it.running,
+                    pending = it.pendingConfigRestart,
+                    reason = it.pendingConfigRestartReason,
+                    appliedManagedPackages = it.appliedManagedPackages,
+                    isSystemLockdownEnabled = it.isSystemLockdownEnabled,
+                )
+            }
             .distinctUntilChanged()
-    }.collectAsState(initial = Triple(false, false, null))
+    }.collectAsState(initial = RestartBannerState())
+    val pendingManagedPackages = remember(settings.rules, context.packageName) {
+        settings.rules.filterKeys { it != context.packageName }
+            .filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
+            .keys
+    }
+    val allowlistChanged = restartBanner.running && pendingManagedPackages != restartBanner.appliedManagedPackages
+    var showAllowlistRebuildConfirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -503,19 +526,28 @@ private fun DualRouteApp(
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 AnimatedVisibility(
-                    visible = restartBanner.first && restartBanner.second,
+                    visible = restartBanner.running && restartBanner.pending,
                     enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                     exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        color = if (allowlistChanged) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        },
                         tonalElevation = 4.dp,
                         shadowElevation = 3.dp,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
+                        val contentTint = if (allowlistChanged) {
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -526,38 +558,51 @@ private fun DualRouteApp(
                                 modifier = Modifier.weight(1f).padding(end = 10.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.RestartAlt,
+                                    imageVector = if (allowlistChanged) Icons.Rounded.WarningAmber else Icons.Rounded.RestartAlt,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    tint = contentTint,
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(
-                                        text = "配置已修改，重启后生效",
+                                        text = if (allowlistChanged) "受管名单已变化，需重建 VPN" else "规则/配置已修改，热应用生效",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = contentTint,
                                     )
-                                    val reasonText = restartBanner.third
-                                    if (!reasonText.isNullOrBlank()) {
-                                        Text(
-                                            text = reasonText,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    val reasonText = restartBanner.reason
+                                    val detailText = when {
+                                        allowlistChanged && !restartBanner.isSystemLockdownEnabled ->
+                                            "未开系统阻断，切换瞬间受管应用可能短暂走默认网络"
+                                        !reasonText.isNullOrBlank() -> reasonText
+                                        else -> "点击右侧在现有 VPN 内直接应用"
                                     }
+                                    Text(
+                                        text = detailText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = contentTint.copy(alpha = 0.85f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                             Button(
                                 onClick = {
-                                    onRestartToApply()
-                                    scope.launch { snackbarHostState.showSnackbar("已重启路由并应用最新配置") }
+                                    if (allowlistChanged && !restartBanner.isSystemLockdownEnabled) {
+                                        showAllowlistRebuildConfirm = true
+                                    } else {
+                                        onRestartToApply()
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                if (allowlistChanged) "已重建 VPN 并应用新受管名单"
+                                                else "已在现有 VPN 内热应用最新配置"
+                                            )
+                                        }
+                                    }
                                 },
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
-                                Text("重启")
+                                Text(if (allowlistChanged) "重建应用" else "应用")
                             }
                         }
                     }
@@ -949,6 +994,38 @@ private fun DualRouteApp(
                 )
             }
         }
+    }
+
+    if (showAllowlistRebuildConfirm) {
+        AlertDialog(
+            onDismissRequest = { showAllowlistRebuildConfirm = false },
+            icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("确认替换系统 VPN 白名单？") },
+            text = {
+                Text(
+                    "受管应用名单已变化，Android 需要重新建立 VPN 接口。\n\n" +
+                        "当前系统未开启「阻止不使用 VPN 的连接」：在重建切换瞬间（由 Android 系统控制），仍应受管的应用（例如禁止联网、仅移动数据）也可能短暂使用系统默认网络。\n\n" +
+                        "提示：若仅修改已受管应用的策略、代理节点或 DNS，不会重建 VPN，可在现有 TUN 内零空窗应用。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAllowlistRebuildConfirm = false
+                        onRestartToApply()
+                        scope.launch { snackbarHostState.showSnackbar("已重启 VPN 并应用新受管名单") }
+                    },
+                ) {
+                    Text("确认重启")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAllowlistRebuildConfirm = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 

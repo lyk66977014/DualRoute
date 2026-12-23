@@ -71,12 +71,30 @@ data class ServiceUiState(
     val running: Boolean = false,
     val statusText: String = "未运行",
     val managedAppCount: Int = 0,
+    val appliedManagedPackages: Set<String> = emptySet(),
+    val isSystemLockdownEnabled: Boolean = false,
     val lastError: String? = null,
     val pendingConfigRestart: Boolean = false,
     val pendingConfigRestartReason: String? = null,
     val networks: DualNetworkSnapshot = DualNetworkSnapshot(),
     val stats: EngineStatsUi = EngineStatsUi(),
     val widgetProxySummary: WidgetProxySummary = WidgetProxySummary(),
+)
+
+internal data class AppliedRuntimeSnapshot(
+    val rules: Map<String, AppRoutingRule> = emptyMap(),
+    val managedPackages: Set<String> = emptySet(),
+    val nodes: List<ProxyNodeConfig> = emptyList(),
+    val groups: List<ProxyGroupConfig> = emptyList(),
+    val resetFallbackOnRecovery: Boolean = true,
+    val lanBypassEnabled: Boolean = true,
+    val proxyFeatureEnabled: Boolean = false,
+    val wifiDnsMode: WifiDnsMode = WifiDnsMode.ROUTER_AUTO,
+    val wifiCustomDns: String = "",
+    val cellularDnsMode: CellularDnsMode = CellularDnsMode.CARRIER_AUTO,
+    val cellularCustomDns: String = "",
+    val proxyDnsMode: ProxyDnsMode = ProxyDnsMode.CLOUDFLARE,
+    val proxyCustomDns: String = "",
 )
 
 internal fun applyPendingRestartMark(state: ServiceUiState, reason: String?): ServiceUiState {
@@ -224,23 +242,50 @@ class DualRouteVpnService : VpnService() {
     private var lastPeriodicProbeMs: Long = 0L
     private var lastObservedTrafficBytes: Long = 0L
     private var lastTrafficActiveMs: Long = 0L
+    private var appliedSnapshot: AppliedRuntimeSnapshot = AppliedRuntimeSnapshot()
+    private val proxyFeatureEnabled: Boolean get() = appliedSnapshot.proxyFeatureEnabled
     private var managedPackages: Set<String> = emptySet()
     private var lastRules: Map<String, AppRoutingRule> = emptyMap()
     private var lastNativeNetKey: String = ""
     private var lastUnderlyingHandles: List<Long> = emptyList()
     @Volatile
     private var stoppingOrStopped: Boolean = false
-    private var resetFallbackOnRecovery: Boolean = true
-    private var lanBypassEnabled: Boolean = true
-    private var proxyFeatureEnabled: Boolean = false
-    private var wifiDnsMode: WifiDnsMode = WifiDnsMode.ROUTER_AUTO
-    private var wifiCustomDns: String = ""
-    private var cellularDnsMode: CellularDnsMode = CellularDnsMode.CARRIER_AUTO
-    private var cellularCustomDns: String = ""
-    private var proxyDnsMode: ProxyDnsMode = ProxyDnsMode.CLOUDFLARE
-    private var proxyCustomDns: String = ""
     private var latestSnapshot: DualNetworkSnapshot = DualNetworkSnapshot()
     private var latestUnderlying: List<Network> = emptyList()
+
+    private fun readLockdownEnabled(): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isLockdownEnabled else false
+    }.getOrDefault(false)
+
+    private fun commitAppliedSnapshot(snap: AppliedRuntimeSnapshot) {
+        appliedSnapshot = snap
+        managedPackages = snap.managedPackages
+        lastRules = snap.rules
+        cachedProxyNodes = snap.nodes
+    }
+
+    private suspend fun buildPreparedSnapshot(): AppliedRuntimeSnapshot {
+        val settings = policyStore.currentSettings()
+        val managed = settings.rules.filterKeys { it != packageName }
+            .filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
+        val nodes = if (settings.proxyFeatureEnabled) nodeStore.currentNodes() else emptyList()
+        val groups = if (settings.proxyFeatureEnabled) nodeStore.currentGroups() else emptyList()
+        return AppliedRuntimeSnapshot(
+            rules = managed,
+            managedPackages = managed.keys.toSet(),
+            nodes = nodes,
+            groups = groups,
+            resetFallbackOnRecovery = settings.resetFallbackOnRecovery,
+            lanBypassEnabled = settings.lanBypassEnabled,
+            proxyFeatureEnabled = settings.proxyFeatureEnabled,
+            wifiDnsMode = settings.wifiDnsMode,
+            wifiCustomDns = settings.wifiCustomDns,
+            cellularDnsMode = settings.cellularDnsMode,
+            cellularCustomDns = settings.cellularCustomDns,
+            proxyDnsMode = settings.proxyDnsMode,
+            proxyCustomDns = settings.proxyCustomDns,
+        )
+    }
 
     private val nativeCallback = object : NativeCallback {
         override fun protectFd(fd: Int): Boolean = this@DualRouteVpnService.protect(fd)
@@ -349,22 +394,8 @@ class DualRouteVpnService : VpnService() {
     }
 
     private suspend fun startRouting() {
-        val settings = policyStore.currentSettings()
-        resetFallbackOnRecovery = settings.resetFallbackOnRecovery
-        lanBypassEnabled = settings.lanBypassEnabled
-        proxyFeatureEnabled = settings.proxyFeatureEnabled
-        wifiDnsMode = settings.wifiDnsMode
-        wifiCustomDns = settings.wifiCustomDns
-        cellularDnsMode = settings.cellularDnsMode
-        cellularCustomDns = settings.cellularCustomDns
-        proxyDnsMode = settings.proxyDnsMode
-        proxyCustomDns = settings.proxyCustomDns
-
-        val managed = settings.rules.filterKeys { it != packageName }
-            .filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
-
-        lastRules = managed
-        val needsCellular = managed.values.any { it.policy.needsCellularKeepAlive }
+        val prepared = buildPreparedSnapshot()
+        val needsCellular = prepared.rules.values.any { it.policy.needsCellularKeepAlive }
 
         if (tracker == null) {
             tracker = NetworkTracker(
@@ -384,13 +415,15 @@ class DualRouteVpnService : VpnService() {
             tracker?.updateCellularKeepAlive(needsCellular)
         }
 
-        if (managed.isEmpty()) {
+        if (prepared.rules.isEmpty()) {
             closeTunAndEngine()
-            managedPackages = emptySet()
+            commitAppliedSnapshot(prepared.copy(managedPackages = emptySet()))
             _uiState.value = _uiState.value.copy(
                 running = true,
                 statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
                 managedAppCount = 0,
+                appliedManagedPackages = emptySet(),
+                isSystemLockdownEnabled = readLockdownEnabled(),
                 lastError = null,
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
@@ -401,10 +434,7 @@ class DualRouteVpnService : VpnService() {
             return
         }
 
-        val nodes = if (proxyFeatureEnabled) nodeStore.currentNodes() else emptyList()
-        val groups = if (proxyFeatureEnabled) nodeStore.currentGroups() else emptyList()
-        pushUidRulesToNative(managed, nodes, groups)
-        establishOrRebuildTun(managed.keys)
+        establishOrRebuildTun(prepared)
         DualRouteTileService.requestSync(applicationContext)
         startStatsLoop()
         startUrlTestLoop()
@@ -412,46 +442,28 @@ class DualRouteVpnService : VpnService() {
     }
 
     private suspend fun applyPolicyReload(userRestart: Boolean = false) {
-        val settings = policyStore.currentSettings()
-        resetFallbackOnRecovery = settings.resetFallbackOnRecovery
-        val lanBypassChanged = lanBypassEnabled != settings.lanBypassEnabled
-        lanBypassEnabled = settings.lanBypassEnabled
-        val proxyToggled = proxyFeatureEnabled != settings.proxyFeatureEnabled
-        proxyFeatureEnabled = settings.proxyFeatureEnabled
+        val prev = appliedSnapshot
+        val prepared = buildPreparedSnapshot()
 
-        val dnsChanged = wifiDnsMode != settings.wifiDnsMode ||
-            wifiCustomDns != settings.wifiCustomDns ||
-            cellularDnsMode != settings.cellularDnsMode ||
-            cellularCustomDns != settings.cellularCustomDns
-        val proxyDnsChanged = proxyDnsMode != settings.proxyDnsMode ||
-            proxyCustomDns != settings.proxyCustomDns
-        wifiDnsMode = settings.wifiDnsMode
-        wifiCustomDns = settings.wifiCustomDns
-        cellularDnsMode = settings.cellularDnsMode
-        cellularCustomDns = settings.cellularCustomDns
-        proxyDnsMode = settings.proxyDnsMode
-        proxyCustomDns = settings.proxyCustomDns
-
-        val oldRules = lastRules
-        val newManaged = settings.rules.filterKeys { it != packageName }
-            .filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
-        lastRules = newManaged
-
-        val needsCellular = newManaged.values.any { it.policy.needsCellularKeepAlive }
-        tracker?.updateCellularKeepAlive(needsCellular)
-
-        if (dnsChanged || userRestart) {
-            pushNetworksToNative(latestSnapshot, force = userRestart)
+        val storeHealth = nodeStore.storeHealthFlow.value
+        val vaultWarning = if (prepared.proxyFeatureEnabled && storeHealth.isLocked) {
+            storeHealth.message ?: "加密节点仓库暂不可用，代理绑定保持失败关闭，请重试解锁"
+        } else {
+            null
         }
 
-        if (newManaged.isEmpty()) {
+        // Case 1: User removed all managed apps -> enter zero-overhead standby cleanly.
+        if (prepared.rules.isEmpty()) {
             closeTunAndEngine()
-            managedPackages = emptySet()
+            commitAppliedSnapshot(prepared.copy(managedPackages = emptySet()))
+            tracker?.updateCellularKeepAlive(false)
             _uiState.value = _uiState.value.copy(
                 running = true,
                 statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
                 managedAppCount = 0,
-                lastError = null,
+                appliedManagedPackages = emptySet(),
+                isSystemLockdownEnabled = readLockdownEnabled(),
+                lastError = vaultWarning,
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
             )
@@ -461,39 +473,53 @@ class DualRouteVpnService : VpnService() {
             return
         }
 
-        val oldNodes = cachedProxyNodes
-        val nodes = if (proxyFeatureEnabled) nodeStore.currentNodes() else emptyList()
-        val groups = if (proxyFeatureEnabled) nodeStore.currentGroups() else emptyList()
-        val nodesChanged = oldNodes != nodes
-        val storeHealth = nodeStore.storeHealthFlow.value
-        if (proxyFeatureEnabled && storeHealth.isLocked) {
-            _uiState.value = _uiState.value.copy(
-                lastError = storeHealth.message ?: "加密节点仓库暂不可用，代理绑定保持失败关闭，请重试解锁",
-            )
-        }
-        pushUidRulesToNative(newManaged, nodes, groups)
+        val allowlistChanged = prepared.rules.keys != prev.managedPackages || tunPfd == null || failClosedBlackhole
 
-        val globalConfigChanged = userRestart && (dnsChanged || proxyDnsChanged || lanBypassChanged || proxyToggled || nodesChanged)
-        for ((pkg, newRule) in newManaged) {
-            if (globalConfigChanged || oldRules[pkg] != newRule || (proxyToggled && newRule.hasProxyOutbound)) {
-                resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
+        // Case 2: Allowlist UNCHANGED -> apply atomically inside the existing TUN (0ms gap, no establish()).
+        if (!allowlistChanged) {
+            val dnsChanged = prev.wifiDnsMode != prepared.wifiDnsMode ||
+                prev.wifiCustomDns != prepared.wifiCustomDns ||
+                prev.cellularDnsMode != prepared.cellularDnsMode ||
+                prev.cellularCustomDns != prepared.cellularCustomDns
+            val proxyDnsChanged = prev.proxyDnsMode != prepared.proxyDnsMode ||
+                prev.proxyCustomDns != prepared.proxyCustomDns
+            val lanBypassChanged = prev.lanBypassEnabled != prepared.lanBypassEnabled
+            val proxyToggled = prev.proxyFeatureEnabled != prepared.proxyFeatureEnabled
+            val nodesChanged = prev.nodes != prepared.nodes
+
+            val needsCellular = prepared.rules.values.any { it.policy.needsCellularKeepAlive }
+            tracker?.updateCellularKeepAlive(needsCellular)
+            if (dnsChanged || userRestart) {
+                pushNetworksToNative(latestSnapshot, cfg = prepared, force = userRestart || dnsChanged)
             }
-        }
-        for (removedPkg in oldRules.keys - newManaged.keys) {
-            resolveUid(removedPkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
-        }
+            pushUidRulesToNative(prepared)
+            commitAppliedSnapshot(prepared.copy(managedPackages = prev.managedPackages))
 
-        if (newManaged.keys != managedPackages || tunPfd == null || failClosedBlackhole) {
-            establishOrRebuildTun(newManaged.keys)
-        } else {
+            val globalConfigChanged = userRestart && (dnsChanged || proxyDnsChanged || lanBypassChanged || proxyToggled || nodesChanged)
+            for ((pkg, newRule) in prepared.rules) {
+                if (globalConfigChanged || prev.rules[pkg] != newRule || (proxyToggled && newRule.hasProxyOutbound)) {
+                    resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
+                }
+            }
+
             _uiState.value = _uiState.value.copy(
-                managedAppCount = managedPackages.size,
-                statusText = "运行中 · 已托管 ${managedPackages.size} 个应用，其余应用绕过 VPN",
+                managedAppCount = appliedSnapshot.managedPackages.size,
+                appliedManagedPackages = appliedSnapshot.managedPackages,
+                isSystemLockdownEnabled = readLockdownEnabled(),
+                statusText = "运行中 · 已托管 ${appliedSnapshot.managedPackages.size} 个应用，其余应用绕过 VPN",
+                lastError = vaultWarning,
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
             )
-            updateNotification("运行中 · ${managedPackages.size} 个受管应用")
+            updateNotification("运行中 · ${appliedSnapshot.managedPackages.size} 个受管应用")
+            DualRouteTileService.requestSync(applicationContext)
+            DualRouteWidgetUpdater.requestUpdate(applicationContext)
+            return
         }
+
+        // Case 3: Allowlist CHANGED -> strictly transactional handover!
+        // DO NOT touch Native rules, Native DNS, appliedSnapshot, or existing connections until establish() succeeds.
+        establishOrRebuildTun(prepared, extraWarning = vaultWarning)
         DualRouteTileService.requestSync(applicationContext)
         DualRouteWidgetUpdater.requestUpdate(applicationContext)
     }
@@ -504,20 +530,34 @@ class DualRouteVpnService : VpnService() {
         val failedPackages: Set<String>,
     )
 
-    private fun establishOrRebuildTun(pkgs: Set<String>) {
+    private fun establishOrRebuildTun(
+        prepared: AppliedRuntimeSnapshot,
+        extraWarning: String? = null,
+    ) {
         val oldPfd = tunPfd
-        val oldManaged = managedPackages
+        val oldManaged = appliedSnapshot.managedPackages
+        val requestedPkgs = prepared.rules.keys
         val tryExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         val attempts = if (tryExclude) listOf(true, false) else listOf(false)
 
         val outcome = TunHandoverCoordinator.execute(
-            requestedPackages = pkgs,
+            requestedPackages = requestedPkgs,
             existingTun = oldPfd,
             existingManaged = oldManaged,
             attempts = attempts,
             establishAttempt = { excludeMulticast ->
-                val built = buildVpnBuilder(pkgs, excludeMulticast)
-                if (built == null) {
+                val built = buildVpnBuilder(requestedPkgs, excludeMulticast)
+                val failedProtected = TunHandoverCoordinator.findFailedProtectedMembers(
+                    existingManaged = oldManaged,
+                    requestedPackages = requestedPkgs,
+                    failedPackages = built.failedPackages,
+                )
+                if (failedProtected.isNotEmpty()) {
+                    TunAttemptResult.ProtectedMembersFailed(
+                        failedProtectedPackages = failedProtected,
+                        message = "仍需受保护的已接管应用添加失败，已中止切换并保留原配置：${failedProtected.joinToString(", ")}",
+                    )
+                } else if (built.addedPackages.isEmpty()) {
                     TunAttemptResult.NoValidApps("未找到有效的已安装受管应用")
                 } else {
                     try {
@@ -537,7 +577,11 @@ class DualRouteVpnService : VpnService() {
                     }
                 }
             },
-            beforeNativeStart = { pushNetworksToNative(latestSnapshot, force = true) },
+            beforeNativeStart = {
+                // Only reached AFTER establish() succeeded: commit new DNS + rules into Go engine.
+                pushNetworksToNative(latestSnapshot, cfg = prepared, force = true)
+                pushUidRulesToNative(prepared)
+            },
             startNativeEngine = { newPfd ->
                 val dupFd = runCatching { ParcelFileDescriptor.dup(newPfd.fileDescriptor) }.getOrNull()
                     ?: return@execute -2
@@ -549,13 +593,15 @@ class DualRouteVpnService : VpnService() {
         when (outcome) {
             is TunHandoverOutcome.Active -> {
                 tunPfd = outcome.activeTun
-                managedPackages = outcome.managedPackages
                 failClosedBlackhole = false
+                commitAppliedSnapshot(prepared.copy(managedPackages = outcome.managedPackages))
+                val needsCellular = prepared.rules.values.any { it.policy.needsCellularKeepAlive }
+                tracker?.updateCellularKeepAlive(needsCellular)
                 val actualCount = outcome.managedPackages.size
                 val partialErr = if (outcome.failedPackages.isNotEmpty()) {
                     "部分受管应用添加失败 (${outcome.failedPackages.size}): ${outcome.failedPackages.joinToString(", ")}"
                 } else {
-                    null
+                    extraWarning
                 }
                 val status = if (outcome.failedPackages.isNotEmpty()) {
                     "运行中 · 实际托管 $actualCount 个应用（${outcome.failedPackages.size} 个未添加）"
@@ -566,6 +612,8 @@ class DualRouteVpnService : VpnService() {
                     running = true,
                     statusText = status,
                     managedAppCount = actualCount,
+                    appliedManagedPackages = outcome.managedPackages,
+                    isSystemLockdownEnabled = readLockdownEnabled(),
                     lastError = partialErr,
                     pendingConfigRestart = false,
                     pendingConfigRestartReason = null,
@@ -575,7 +623,8 @@ class DualRouteVpnService : VpnService() {
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
             }
             is TunHandoverOutcome.PreservedExisting -> {
-                // Establish failed BEFORE Android replaced the old TUN: keep the active old TUN & managed set intact!
+                // Establish/allowlist failed BEFORE Android replaced the old TUN:
+                // Old TUN, old allowlist, old Native rules, old DNS, and old connections remain 100% untouched!
                 tunPfd = outcome.activeTun
                 managedPackages = outcome.managedPackages
                 val count = outcome.managedPackages.size
@@ -583,7 +632,9 @@ class DualRouteVpnService : VpnService() {
                     running = true,
                     statusText = "运行中 · 保留原接管 ($count 应用)，新配置未生效",
                     managedAppCount = count,
-                    lastError = "重建 VPN 失败，已保留原接管保护：${outcome.errorMessage}",
+                    appliedManagedPackages = outcome.managedPackages,
+                    isSystemLockdownEnabled = readLockdownEnabled(),
+                    lastError = "重建 VPN 失败，已完整保留原规则与原接管：${outcome.errorMessage}",
                     pendingConfigRestart = true,
                     pendingConfigRestartReason = "新配置未生效，点击重试",
                 )
@@ -601,6 +652,8 @@ class DualRouteVpnService : VpnService() {
                     running = true,
                     statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
                     managedAppCount = count,
+                    appliedManagedPackages = outcome.managedPackages,
+                    isSystemLockdownEnabled = readLockdownEnabled(),
                     lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
                     pendingConfigRestart = true,
                     pendingConfigRestartReason = "引擎启动失败，点击重试",
@@ -612,6 +665,7 @@ class DualRouteVpnService : VpnService() {
                 _uiState.value = _uiState.value.copy(
                     running = false,
                     statusText = "启动失败",
+                    appliedManagedPackages = emptySet(),
                     lastError = outcome.errorMessage,
                 )
                 stopAllLocked(stopSelfNow = true)
@@ -619,7 +673,7 @@ class DualRouteVpnService : VpnService() {
         }
     }
 
-    private fun buildVpnBuilder(pkgs: Set<String>, excludeMulticast: Boolean): BuiltVpnResult? {
+    private fun buildVpnBuilder(pkgs: Set<String>, excludeMulticast: Boolean): BuiltVpnResult {
         val builder = Builder()
             .setSession("双网路由 DualRoute")
             .setMtu(TUN_MTU)
@@ -662,7 +716,7 @@ class DualRouteVpnService : VpnService() {
                 failed.add(pkg)
             }
         }
-        return if (added.isNotEmpty()) BuiltVpnResult(builder, added, failed) else null
+        return BuiltVpnResult(builder, added, failed)
     }
 
     private fun handleNetworkSnapshot(snap: DualNetworkSnapshot, underlying: List<Network>) {
@@ -686,20 +740,24 @@ class DualRouteVpnService : VpnService() {
         }
     }
 
-    private fun pushNetworksToNative(snap: DualNetworkSnapshot, force: Boolean = false) {
+    private fun pushNetworksToNative(
+        snap: DualNetworkSnapshot,
+        cfg: AppliedRuntimeSnapshot = appliedSnapshot,
+        force: Boolean = false,
+    ) {
         val w = snap.wifi
         val c = snap.cellular
         val o = snap.other
         val effectiveWifiDns = when {
-            wifiDnsMode == WifiDnsMode.CUSTOM ->
-                parseCustomDnsServers(wifiCustomDns).ifEmpty { w.dnsServers }
-            wifiDnsMode.servers.isNotEmpty() -> wifiDnsMode.servers
+            cfg.wifiDnsMode == WifiDnsMode.CUSTOM ->
+                parseCustomDnsServers(cfg.wifiCustomDns).ifEmpty { w.dnsServers }
+            cfg.wifiDnsMode.servers.isNotEmpty() -> cfg.wifiDnsMode.servers
             else -> w.dnsServers
         }
         val effectiveCellDns = when {
-            cellularDnsMode == CellularDnsMode.CUSTOM ->
-                parseCustomDnsServers(cellularCustomDns).ifEmpty { c.dnsServers }
-            cellularDnsMode.servers.isNotEmpty() -> cellularDnsMode.servers
+            cfg.cellularDnsMode == CellularDnsMode.CUSTOM ->
+                parseCustomDnsServers(cfg.cellularCustomDns).ifEmpty { c.dnsServers }
+            cfg.cellularDnsMode.servers.isNotEmpty() -> cfg.cellularDnsMode.servers
             else -> c.dnsServers
         }
         val wHandle = if (w.isReady) w.handle else 0L
@@ -732,16 +790,32 @@ class DualRouteVpnService : VpnService() {
     }
 
     private fun handlePreferredNetworkStabilized(recoveredKind: String, readyHandle: Long) {
-        if (!resetFallbackOnRecovery) return
+        if (!appliedSnapshot.resetFallbackOnRecovery) return
         if (recoveredKind != "WIFI" && recoveredKind != "CELLULAR") return
         Log.i(TAG, "$recoveredKind stabilized (handle=$readyHandle); resetting only fallback connections")
         NativeEngine.nativeResetFallbackForKind(recoveredKind)
+    }
+
+    private fun pushUidRulesToNative(cfg: AppliedRuntimeSnapshot) {
+        pushUidRulesToNative(
+            rules = cfg.rules,
+            nodes = cfg.nodes,
+            groups = cfg.groups,
+            lanBypass = cfg.lanBypassEnabled,
+            proxyEnabled = cfg.proxyFeatureEnabled,
+            proxyDnsModeVal = cfg.proxyDnsMode,
+            proxyCustomDnsVal = cfg.proxyCustomDns,
+        )
     }
 
     private fun pushUidRulesToNative(
         rules: Map<String, AppRoutingRule>,
         nodes: List<ProxyNodeConfig>,
         groups: List<ProxyGroupConfig>,
+        lanBypass: Boolean = appliedSnapshot.lanBypassEnabled,
+        proxyEnabled: Boolean = appliedSnapshot.proxyFeatureEnabled,
+        proxyDnsModeVal: ProxyDnsMode = appliedSnapshot.proxyDnsMode,
+        proxyCustomDnsVal: String = appliedSnapshot.proxyCustomDns,
     ) {
         val currentHealth = _uiState.value.stats.nodeHealth
         val uidRules = HashMap<Int, AppRoutingRule>()
@@ -792,13 +866,13 @@ class DualRouteVpnService : VpnService() {
             ?: groups.firstOrNull { it.mode == ProxyGroupMode.URL_TEST && it.urlTestUrl.isNotBlank() }?.urlTestUrl
             ?: DEFAULT_URL_TEST_URL
         val effectiveProxyDns = when {
-            proxyDnsMode == ProxyDnsMode.CUSTOM ->
-                parseCustomDnsServers(proxyCustomDns).ifEmpty { ProxyDnsMode.CLOUDFLARE.servers }
-            else -> proxyDnsMode.servers
+            proxyDnsModeVal == ProxyDnsMode.CUSTOM ->
+                parseCustomDnsServers(proxyCustomDnsVal).ifEmpty { ProxyDnsMode.CLOUDFLARE.servers }
+            else -> proxyDnsModeVal.servers
         }
         val payload = NativeEngine.encodePoliciesEnvelope(
-            lanBypass = lanBypassEnabled,
-            proxyFeatureEnabled = proxyFeatureEnabled,
+            lanBypass = lanBypass,
+            proxyFeatureEnabled = proxyEnabled,
             proxyDns = effectiveProxyDns,
             proxyNodes = nodes,
             uidRules = uidRules,
@@ -806,7 +880,7 @@ class DualRouteVpnService : VpnService() {
         )
         NativeEngine.nativeUpdatePolicies(payload)
         cachedProxyNodes = nodes
-        val summary = computeWidgetProxySummary(nodes, uidRules, _uiState.value.stats)
+        val summary = computeWidgetProxySummary(nodes, uidRules, _uiState.value.stats, proxyEnabled)
         if (summary != _uiState.value.widgetProxySummary) {
             _uiState.value = _uiState.value.copy(widgetProxySummary = summary)
             DualRouteWidgetUpdater.requestUpdate(applicationContext)
@@ -817,8 +891,9 @@ class DualRouteVpnService : VpnService() {
         nodes: List<ProxyNodeConfig>,
         uidRules: Map<Int, AppRoutingRule>,
         stats: EngineStatsUi,
+        proxyEnabled: Boolean = appliedSnapshot.proxyFeatureEnabled,
     ): WidgetProxySummary {
-        if (!proxyFeatureEnabled) {
+        if (!proxyEnabled) {
             return WidgetProxySummary("代理出站 · 未启用", "关闭")
         }
         val primaryNodeId = uidRules.values.firstNotNullOfOrNull { r ->
@@ -859,12 +934,13 @@ class DualRouteVpnService : VpnService() {
                 if (!DualRouteWidgetUpdater.hasAnyWidgets(applicationContext)) continue
 
                 val stats = if (_uiVisible.value) _uiState.value.stats else NativeEngine.getStats()
-                val summary = if (proxyFeatureEnabled) {
-                    computeWidgetProxySummary(cachedProxyNodes, emptyMap(), stats)
+                val proxyEnabledNow = appliedSnapshot.proxyFeatureEnabled
+                val summary = if (proxyEnabledNow) {
+                    computeWidgetProxySummary(cachedProxyNodes, emptyMap(), stats, true)
                 } else {
                     WidgetProxySummary("代理出站 · 未启用", "关闭")
                 }
-                val finalSummary = if (proxyFeatureEnabled && _uiState.value.widgetProxySummary.label.startsWith("代理 · ")) {
+                val finalSummary = if (proxyEnabledNow && _uiState.value.widgetProxySummary.label.startsWith("代理 · ")) {
                     // Refresh badge latency for the currently bound primary node
                     val currentLabel = _uiState.value.widgetProxySummary.label
                     val matched = cachedProxyNodes.firstOrNull { "代理 · ${it.name}" == currentLabel }
@@ -998,13 +1074,15 @@ class DualRouteVpnService : VpnService() {
         runCatching { NativeEngine.nativeUpdatePolicies("{}") }
         tracker?.stop()
         tracker = null
-        managedPackages = emptySet()
+        commitAppliedSnapshot(AppliedRuntimeSnapshot())
         lastNativeNetKey = ""
         lastUnderlyingHandles = emptyList()
         _uiState.value = _uiState.value.copy(
             running = false,
             statusText = "已停止",
             managedAppCount = 0,
+            appliedManagedPackages = emptySet(),
+            isSystemLockdownEnabled = false,
             pendingConfigRestart = false,
             pendingConfigRestartReason = null,
             stats = EngineStatsUi(),

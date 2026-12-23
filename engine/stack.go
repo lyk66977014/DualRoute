@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,9 +38,10 @@ const (
 )
 
 var (
-	tcpBufPool = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
-	udpBufPool = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
-	dnsBufPool = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
+	nextTunStackID atomic.Uint64
+	tcpBufPool     = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+	udpBufPool     = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
+	dnsBufPool     = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
 )
 
 type uidCacheKey struct {
@@ -55,6 +57,7 @@ type uidCacheEntry struct {
 
 type TunStack struct {
 	mu       sync.Mutex
+	stackID  uint64
 	tunFd    *os.File
 	ep       *channel.Endpoint
 	stk      *stack.Stack
@@ -121,6 +124,7 @@ func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &TunStack{
+		stackID:  nextTunStackID.Add(1),
 		tunFd:    tunFile,
 		ep:       ep,
 		stk:      stk,
@@ -165,6 +169,10 @@ func (ts *TunStack) stopInternal(clearGlobalState bool) {
 	if clearGlobalState {
 		ts.router.CloseAllConns()
 		ts.router.health.StopAll()
+	} else {
+		// Close all active/idle connections owned by this superseded TunStack so upstream
+		// sockets and blocked TCP/UDP relay goroutines exit cleanly without touching the new stack.
+		ts.router.CloseConnsForStack(ts.stackID)
 	}
 	if ts.ep != nil {
 		ts.ep.Close()
@@ -437,7 +445,7 @@ func (ts *TunStack) handleTCP(
 	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 
-	connID := ts.router.TrackConn(uid, dec, policy, pairCloser{client, upstream})
+	connID := ts.router.TrackConnForStack(ts.stackID, uid, dec, policy, pairCloser{client, upstream})
 	defer ts.router.UntrackConn(connID)
 
 	var wg sync.WaitGroup
@@ -668,7 +676,7 @@ func (ts *TunStack) handleUDP(
 	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 
-	connID := ts.router.TrackConn(uid, dec, policy, pairCloser{client, upstream})
+	connID := ts.router.TrackConnForStack(ts.stackID, uid, dec, policy, pairCloser{client, upstream})
 	defer ts.router.UntrackConn(connID)
 
 	bufPool := &udpBufPool

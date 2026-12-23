@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func dualReadyNetworks() NetworkState {
@@ -336,5 +337,74 @@ func TestP1_HotReloadBetweenDecideAndOutboundLookup_NeverDialsDirect(t *testing.
 				})
 			}
 		})
+	}
+}
+
+func TestP1_HandoverClosesOnlySupersededStackConnectionsAndUnblocksIdleRelays(t *testing.T) {
+	r := NewRouter()
+	dec := RouteDecision{
+		Allow:      true,
+		Kind:       KindWifi,
+		Handle:     101,
+		OutboundID: OutboundIDDirect,
+		PathKey:    "WIFI:direct",
+	}
+
+	// Simulate 5 repeated TUN handover cycles with idle blocked relay goroutines on each old stack.
+	var prevStackID uint64
+	var prevUnblocked chan struct{}
+
+	for cycle := 1; cycle <= 5; cycle++ {
+		curStackID := uint64(cycle)
+		c1, c2 := net.Pipe()
+		unblocked := make(chan struct{})
+
+		connID := r.TrackConnForStack(curStackID, 10000+cycle, dec, PolicyWifiOnly, c1)
+
+		// Idle TCP relay goroutine blocked on Read()
+		go func(conn net.Conn, id uint64, done chan struct{}) {
+			defer close(done)
+			defer r.UntrackConn(id)
+			defer c2.Close()
+			buf := make([]byte, 64)
+			_, _ = conn.Read(buf)
+		}(c1, connID, unblocked)
+
+		if r.TrackedConnCountForStack(curStackID) != 1 {
+			t.Fatalf("cycle %d: expected 1 tracked conn on new stack %d", cycle, curStackID)
+		}
+
+		// Handover completes: supersede previous stack ONLY.
+		if prevStackID != 0 {
+			closed := r.CloseConnsForStack(prevStackID)
+			if closed != 1 {
+				t.Fatalf("cycle %d: expected CloseConnsForStack(%d)=1, got %d", cycle, prevStackID, closed)
+			}
+			select {
+			case <-prevUnblocked:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("cycle %d: idle relay goroutine on superseded stack %d remained blocked!", cycle, prevStackID)
+			}
+			if rem := r.TrackedConnCountForStack(prevStackID); rem != 0 {
+				t.Fatalf("cycle %d: expected 0 tracked conns on old stack %d, got %d", cycle, prevStackID, rem)
+			}
+			// Replacement stack's connection MUST remain completely untouched.
+			if curRem := r.TrackedConnCountForStack(curStackID); curRem != 1 {
+				t.Fatalf("cycle %d: replacement stack %d connection was unexpectedly closed!", cycle, curStackID)
+			}
+		}
+
+		prevStackID = curStackID
+		prevUnblocked = unblocked
+	}
+
+	// Final cleanup of the last active stack.
+	if closed := r.CloseConnsForStack(prevStackID); closed != 1 {
+		t.Fatalf("final cleanup: expected 1 closed, got %d", closed)
+	}
+	select {
+	case <-prevUnblocked:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("final stack idle relay goroutine remained blocked")
 	}
 }

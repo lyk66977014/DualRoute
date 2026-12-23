@@ -1,9 +1,11 @@
 package com.dualroute.app.vpn
 
 /**
- * Pure, JVM-testable handover coordinator encoding Android VpnService's atomic establish() semantics:
- * - Never closes the old TUN before establish() succeeds.
- * - Preserves the active old TUN if establish() or allowed-app building fails during a rebuild.
+ * Pure, JVM-testable handover coordinator encoding transactional Android VpnService establish() semantics:
+ * - Never mutates Native rules/DNS (beforeNativeStart) or closes the old TUN before establish() succeeds.
+ * - Aborts BEFORE establish() if any still-required protected member from the existing allowlist fails
+ *   addAllowedApplication(), preserving the existing TUN, rules, DNS, and connections intact.
+ * - Preserves the active old TUN (along with untouched old rules/DNS) if establish() fails during a rebuild.
  * - Holds the newly established TUN open as a fail-closed blackhole if the native engine fails
  *   to start after Android has already switched routing to the new TUN (closing the obsolete old TUN).
  */
@@ -13,6 +15,11 @@ internal sealed class TunAttemptResult<out T> {
         val addedPackages: Set<String>,
         val failedPackages: Set<String>,
     ) : TunAttemptResult<T>()
+
+    data class ProtectedMembersFailed(
+        val failedProtectedPackages: Set<String>,
+        val message: String,
+    ) : TunAttemptResult<Nothing>()
 
     data class NoValidApps(val message: String) : TunAttemptResult<Nothing>()
     data class EstablishDenied(val message: String) : TunAttemptResult<Nothing>()
@@ -43,6 +50,20 @@ internal sealed class TunHandoverOutcome<out T> {
 }
 
 internal object TunHandoverCoordinator {
+    /**
+     * Checks whether any previously protected package that is STILL required in [requestedPackages]
+     * failed to be added to the replacement VPN allowlist.
+     */
+    fun findFailedProtectedMembers(
+        existingManaged: Set<String>,
+        requestedPackages: Set<String>,
+        failedPackages: Set<String>,
+    ): Set<String> {
+        if (existingManaged.isEmpty() || failedPackages.isEmpty()) return emptySet()
+        val stillRequired = existingManaged.intersect(requestedPackages)
+        return stillRequired.intersect(failedPackages)
+    }
+
     fun <T> execute(
         requestedPackages: Set<String>,
         existingTun: T?,
@@ -60,6 +81,10 @@ internal object TunHandoverCoordinator {
             when (val res = establishAttempt(excludeMulticast)) {
                 is TunAttemptResult.Established -> {
                     established = res
+                    break
+                }
+                is TunAttemptResult.ProtectedMembersFailed -> {
+                    errorMsg = res.message
                     break
                 }
                 is TunAttemptResult.NoValidApps -> {
@@ -89,6 +114,8 @@ internal object TunHandoverCoordinator {
             }
         }
 
+        // Transactional commit point: push prepared Native networks/DNS & UID rules ONLY AFTER
+        // establish() succeeded so failed establish() never mutates active old TUN routing state.
         beforeNativeStart()
         val rc = startNativeEngine(established.tun)
         if (rc != 0) {

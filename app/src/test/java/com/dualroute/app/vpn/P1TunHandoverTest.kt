@@ -55,24 +55,67 @@ class P1TunHandoverTest {
     }
 
     @Test
-    fun rebuildEstablishFails_preservesExistingTunAndManagedSet() {
+    fun rebuildEstablishFails_preservesExistingTunAndManagedSet_withoutMutatingNativeState() {
         val oldTun = FakeTun("old-tun")
+        var nativeMutated = false
         val outcome = TunHandoverCoordinator.execute(
             requestedPackages = setOf("app.block", "app.new"),
             existingTun = oldTun,
             existingManaged = setOf("app.block"),
             attempts = listOf(true, false),
             establishAttempt = { TunAttemptResult.EstablishDenied("VPN revoked") },
-            beforeNativeStart = { error("must not run") },
+            beforeNativeStart = { nativeMutated = true },
             startNativeEngine = { error("must not run") },
             closeTun = { error("must not close existing active TUN on establish failure") },
         )
 
         assertTrue(outcome is TunHandoverOutcome.PreservedExisting)
+        assertFalse("Native rules/DNS must NOT be mutated when establish() fails", nativeMutated)
         val preserved = outcome as TunHandoverOutcome.PreservedExisting
         assertEquals(oldTun, preserved.activeTun)
         assertEquals(setOf("app.block"), preserved.managedPackages)
         assertFalse(oldTun.closed)
+    }
+
+    @Test
+    fun protectedOldMemberAddFailed_abortsBeforeEstablishAndPreservesOldConfig() {
+        val oldTun = FakeTun("old-tun")
+        var establishCalled = false
+        var nativeMutated = false
+
+        val existingManaged = setOf("app.block", "app.cellonly")
+        val requested = setOf("app.block", "app.cellonly", "app.new")
+        val failedPkgs = setOf("app.block") // still-required protected old member failed!
+        val failedProtected = TunHandoverCoordinator.findFailedProtectedMembers(
+            existingManaged = existingManaged,
+            requestedPackages = requested,
+            failedPackages = failedPkgs,
+        )
+        assertEquals(setOf("app.block"), failedProtected)
+
+        val outcome = TunHandoverCoordinator.execute(
+            requestedPackages = requested,
+            existingTun = oldTun,
+            existingManaged = existingManaged,
+            attempts = listOf(true, false),
+            establishAttempt = {
+                if (failedProtected.isNotEmpty()) {
+                    TunAttemptResult.ProtectedMembersFailed(failedProtected, "protected member failed")
+                } else {
+                    establishCalled = true
+                    TunAttemptResult.Established(FakeTun("new"), setOf("app.cellonly", "app.new"), failedPkgs)
+                }
+            },
+            beforeNativeStart = { nativeMutated = true },
+            startNativeEngine = { error("must not run") },
+            closeTun = { error("must not close existing active TUN") },
+        )
+
+        assertTrue(outcome is TunHandoverOutcome.PreservedExisting)
+        assertFalse("must abort BEFORE calling establish()", establishCalled)
+        assertFalse("must NOT push new Native rules/DNS", nativeMutated)
+        assertFalse("old TUN must stay active", oldTun.closed)
+        assertEquals(existingManaged, (outcome as TunHandoverOutcome.PreservedExisting).managedPackages)
     }
 
     @Test
