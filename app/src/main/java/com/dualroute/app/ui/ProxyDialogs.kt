@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Link
@@ -38,6 +40,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.UnfoldLess
+import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -65,6 +69,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +103,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+private data class NodeSubscriptionSection(
+    val key: String,
+    val title: String,
+    val nodes: List<ProxyNodeConfig>,
+    val subscription: SubscriptionConfig?,
+)
+
+private fun formatBytesShort(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+    if (gb >= 1.0) return String.format(Locale.US, "%.1f GB", gb)
+    val mb = bytes / (1024.0 * 1024.0)
+    if (mb >= 1.0) return String.format(Locale.US, "%.0f MB", mb)
+    return "${bytes / 1024} KB"
+}
 
 @Composable
 fun NodesScreen(
@@ -135,6 +156,7 @@ fun NodesScreen(
     var showImportDialog by remember { mutableStateOf(false) }
     var showSubsDialog by remember { mutableStateOf(false) }
     var sortByLatency by remember { mutableStateOf(false) }
+    val expandedSections = remember { mutableStateMapOf<String, Boolean>() }
     val nodeById = remember(nodes) { nodes.associateBy { it.id } }
 
     val displayNodes = remember(nodes, nodeHealth, sortByLatency) {
@@ -165,6 +187,61 @@ fun NodesScreen(
             )
         }
     }
+
+    val nodeSections = remember(displayNodes, subscriptions) {
+        val subById = subscriptions.associateBy { it.id }
+        val grouped = LinkedHashMap<String, MutableList<ProxyNodeConfig>>()
+        val sectionTitles = HashMap<String, String>()
+        val sectionSubs = HashMap<String, SubscriptionConfig?>()
+
+        // Preserve subscription order first
+        for (sub in subscriptions) {
+            val k = "sub:${sub.id}"
+            sectionTitles[k] = sub.name.ifBlank { "未命名订阅" }
+            sectionSubs[k] = sub
+        }
+
+        for (n in displayNodes) {
+            val key = when {
+                n.subscriptionId.isNotBlank() -> "sub:${n.subscriptionId}"
+                n.subscriptionName.isNotBlank() -> "subname:${n.subscriptionName}"
+                else -> "manual"
+            }
+            if (key !in sectionTitles) {
+                sectionTitles[key] = when {
+                    n.subscriptionId.isNotBlank() ->
+                        subById[n.subscriptionId]?.name?.ifBlank { n.subscriptionName } ?: n.subscriptionName.ifBlank { "订阅节点" }
+                    n.subscriptionName.isNotBlank() -> n.subscriptionName
+                    else -> "手动添加 / 导入节点"
+                }
+                sectionSubs[key] = subById[n.subscriptionId]
+            }
+            grouped.getOrPut(key) { mutableListOf() }.add(n)
+        }
+
+        val orderedKeys = buildList {
+            for (sub in subscriptions) {
+                val k = "sub:${sub.id}"
+                if (k in grouped) add(k)
+            }
+            for (k in grouped.keys) {
+                if (k !in this && k != "manual") add(k)
+            }
+            if ("manual" in grouped) add("manual")
+        }
+
+        orderedKeys.map { k ->
+            NodeSubscriptionSection(
+                key = k,
+                title = sectionTitles[k] ?: "节点分组",
+                nodes = grouped[k].orEmpty(),
+                subscription = sectionSubs[k],
+            )
+        }
+    }
+
+    val defaultExpanded = nodeSections.size <= 1
+    val anyExpanded = nodeSections.any { expandedSections[it.key] ?: defaultExpanded }
 
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -468,6 +545,25 @@ fun NodesScreen(
                                 },
                                 label = { Text("按延迟排序") },
                             )
+                            if (nodeSections.size > 1) {
+                                FilterChip(
+                                    selected = anyExpanded,
+                                    onClick = {
+                                        val target = !anyExpanded
+                                        for (sec in nodeSections) {
+                                            expandedSections[sec.key] = target
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (anyExpanded) Icons.Rounded.UnfoldLess else Icons.Rounded.UnfoldMore,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    label = { Text(if (anyExpanded) "全部收起" else "全部展开") },
+                                )
+                            }
                         }
                     }
                 }
@@ -517,14 +613,109 @@ fun NodesScreen(
                     }
                 }
             } else {
-                items(displayNodes, key = { it.id }) { node ->
-                    val wifiH = nodeHealth["WIFI:node:${node.id}"]
-                    val cellH = nodeHealth["CELLULAR:node:${node.id}"]
-                    Card(
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                nodeSections.forEach { section ->
+                    val isExpanded = expandedSections[section.key] ?: defaultExpanded
+                    val healthyCount = section.nodes.count { n ->
+                        val h = nodeHealth["WIFI:node:${n.id}"] ?: nodeHealth["CELLULAR:node:${n.id}"]
+                        h?.status == "HEALTHY"
+                    }
+                    item(key = "sec_hdr_${section.key}") {
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isExpanded) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainer
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { expandedSections[section.key] = !isExpanded },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (section.key == "manual") Icons.Rounded.Hub else Icons.Rounded.RssFeed,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(7.dp).size(18.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column {
+                                        Text(
+                                            text = section.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val subMeta = buildString {
+                                            append("${section.nodes.size} 个节点")
+                                            if (healthyCount > 0) append(" · 正常 $healthyCount")
+                                            val sub = section.subscription
+                                            if (sub != null && sub.totalBytes > 0L) {
+                                                val used = sub.uploadBytes + sub.downloadBytes
+                                                append(" · 已用 ${formatBytesShort(used)}/${formatBytesShort(sub.totalBytes)}")
+                                            }
+                                        }
+                                        Text(
+                                            text = subMeta,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    ) {
+                                        Text(
+                                            text = "${section.nodes.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (isExpanded) "收起" else "展开",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isExpanded) {
+                        items(section.nodes, key = { it.id }) { node ->
+                            val wifiH = nodeHealth["WIFI:node:${node.id}"]
+                            val cellH = nodeHealth["CELLULAR:node:${node.id}"]
+                            Card(
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp),
+                            ) {
                         Column(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(16.dp),
@@ -646,6 +837,8 @@ fun NodesScreen(
                                     }
                                 }
                             }
+                        }
+                    }
                         }
                     }
                 }
