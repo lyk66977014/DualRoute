@@ -107,7 +107,7 @@ internal sealed class AllowlistGateDecision {
  */
 internal object AllowlistConfirmationGate {
     fun evaluate(
-        actualAppliedManaged: Set<String>,
+        actualTunManaged: Set<String>,
         preparedManaged: Set<String>,
         hasActiveTun: Boolean,
         inBlackhole: Boolean,
@@ -115,11 +115,12 @@ internal object AllowlistConfirmationGate {
         confirmedTargetPackages: Set<String>?,
         confirmedLockdownEnabled: Boolean?,
     ): AllowlistGateDecision {
-        val allowlistChanged = preparedManaged != actualAppliedManaged
+        val allowlistChanged = preparedManaged != actualTunManaged
         if (!allowlistChanged && (preparedManaged.isEmpty() || (hasActiveTun && !inBlackhole))) {
             return AllowlistGateDecision.ApplyInPlace
         }
-        if (allowlistChanged && !liveSystemLockdownEnabled) {
+        val replacingActiveTunAllowlist = hasActiveTun && allowlistChanged
+        if (replacingActiveTunAllowlist && !liveSystemLockdownEnabled) {
             val targetMatches = confirmedTargetPackages != null && confirmedTargetPackages == preparedManaged
             val lockdownStillValid = confirmedLockdownEnabled == false
             if (!targetMatches || !lockdownStillValid) {
@@ -436,8 +437,9 @@ class DualRouteVpnService : VpnService() {
     private lateinit var nodeStore: ProxyNodeStore
 
     private var tracker: NetworkTracker? = null
-    private var tunPfd: ParcelFileDescriptor? = null
-    private var failClosedBlackhole: Boolean = false
+    // Single source of truth for Android's live TUN allowlist & blackhole state, shared by
+    // AllowlistConfirmationGate and TunHandoverCoordinator old-member protection.
+    private var activeTunState: ActiveTunState<ParcelFileDescriptor> = ActiveTunState()
     private var statsJob: Job? = null
     private var widgetSyncJob: Job? = null
     private var urlTestJob: Job? = null
@@ -450,7 +452,6 @@ class DualRouteVpnService : VpnService() {
     private var lastTrafficActiveMs: Long = 0L
     private var appliedSnapshot: AppliedRuntimeSnapshot = AppliedRuntimeSnapshot()
     private val proxyFeatureEnabled: Boolean get() = appliedSnapshot.proxyFeatureEnabled
-    private var managedPackages: Set<String> = emptySet()
     private var lastRules: Map<String, AppRoutingRule> = emptyMap()
     private var lastNativeNetKey: String = ""
     private var lastUnderlyingHandles: List<Long> = emptyList()
@@ -465,7 +466,6 @@ class DualRouteVpnService : VpnService() {
 
     private fun commitAppliedSnapshot(snap: AppliedRuntimeSnapshot) {
         appliedSnapshot = snap
-        managedPackages = snap.managedPackages
         lastRules = snap.rules
         cachedProxyNodes = snap.nodes
     }
@@ -692,13 +692,15 @@ class DualRouteVpnService : VpnService() {
             null
         }
 
-        // Authoritative service-side allowlist gate: compares ACTUAL currently-applied managed set
-        // against prepared managed set with LIVE isLockdownEnabled() before touching TUN or Native.
+        // Authoritative service-side allowlist gate: compares the ACTUAL allowlist currently held
+        // by Android's live TUN (including FailClosedBlackhole) against preparedManaged with LIVE
+        // isLockdownEnabled() before touching TUN or Native.
+        val currentTun = activeTunState
         val gate = AllowlistConfirmationGate.evaluate(
-            actualAppliedManaged = prev.managedPackages,
+            actualTunManaged = currentTun.managedPackages,
             preparedManaged = prepared.rules.keys,
-            hasActiveTun = tunPfd != null,
-            inBlackhole = failClosedBlackhole,
+            hasActiveTun = currentTun.hasActiveTun,
+            inBlackhole = currentTun.inBlackhole,
             liveSystemLockdownEnabled = liveLockdown,
             confirmedTargetPackages = confirmedAllowlist,
             confirmedLockdownEnabled = confirmedLockdownEnabled,
@@ -707,10 +709,11 @@ class DualRouteVpnService : VpnService() {
         if (gate is AllowlistGateDecision.RequireConfirmation) {
             _uiState.value = _uiState.value.copy(
                 isSystemLockdownEnabled = liveLockdown,
+                appliedManagedPackages = currentTun.managedPackages,
                 pendingAllowlistConfirmation = AllowlistConfirmationRequest(
                     requestId = confirmReqSeq.incrementAndGet(),
                     targetManagedPackages = gate.targetManagedPackages,
-                    appliedManagedPackages = prev.managedPackages,
+                    appliedManagedPackages = currentTun.managedPackages,
                 ),
             )
             return
@@ -768,18 +771,18 @@ class DualRouteVpnService : VpnService() {
                 pushNetworksToNative(latestSnapshot, cfg = prepared, force = userRestart || dnsChanged)
             }
             pushUidRulesToNative(prepared)
-            commitAppliedSnapshot(prepared.copy(managedPackages = prev.managedPackages))
+            commitAppliedSnapshot(prepared.copy(managedPackages = currentTun.managedPackages))
 
             for (pkg in affectedPkgs) {
                 resolveUid(pkg)?.let { NativeEngine.nativeResetConnectionsForUid(it) }
             }
 
             _uiState.value = _uiState.value.copy(
-                managedAppCount = appliedSnapshot.managedPackages.size,
-                appliedManagedPackages = appliedSnapshot.managedPackages,
+                managedAppCount = currentTun.managedPackages.size,
+                appliedManagedPackages = currentTun.managedPackages,
                 isSystemLockdownEnabled = liveLockdown,
                 pendingAllowlistConfirmation = null,
-                statusText = "运行中 · 已托管 ${appliedSnapshot.managedPackages.size} 个应用，其余应用绕过 VPN",
+                statusText = "运行中 · 已托管 ${currentTun.managedPackages.size} 个应用，其余应用绕过 VPN",
                 lastApplyFeedback = if (userRestart) {
                     ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, "已在现有 VPN 内热应用最新配置")
                 } else {
@@ -789,7 +792,7 @@ class DualRouteVpnService : VpnService() {
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
             )
-            updateNotification("运行中 · ${appliedSnapshot.managedPackages.size} 个受管应用")
+            updateNotification("运行中 · ${currentTun.managedPackages.size} 个受管应用")
             DualRouteTileService.requestSync(applicationContext)
             DualRouteWidgetUpdater.requestUpdate(applicationContext)
             return
@@ -813,8 +816,9 @@ class DualRouteVpnService : VpnService() {
         extraWarning: String? = null,
         emitUserFeedback: Boolean = false,
     ) {
-        val oldPfd = tunPfd
-        val oldManaged = appliedSnapshot.managedPackages
+        val currentTun = activeTunState
+        val oldPfd = currentTun.tun
+        val oldManaged = currentTun.managedPackages
         val requestedPkgs = prepared.rules.keys
         val tryExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         val attempts = if (tryExclude) listOf(true, false) else listOf(false)
@@ -869,14 +873,14 @@ class DualRouteVpnService : VpnService() {
             closeTun = { pfd -> runCatching { pfd.close() } },
         )
 
+        activeTunState = TunHandoverCoordinator.applyOutcome(currentTun, outcome)
+
         when (outcome) {
             is TunHandoverOutcome.Active -> {
-                tunPfd = outcome.activeTun
-                failClosedBlackhole = false
-                commitAppliedSnapshot(prepared.copy(managedPackages = outcome.managedPackages))
+                commitAppliedSnapshot(prepared.copy(managedPackages = activeTunState.managedPackages))
                 val needsCellular = prepared.rules.values.any { it.policy.needsCellularKeepAlive }
                 tracker?.updateCellularKeepAlive(needsCellular)
-                val actualCount = outcome.managedPackages.size
+                val actualCount = activeTunState.managedPackages.size
                 val partialErr = if (outcome.failedPackages.isNotEmpty()) {
                     "部分受管应用添加失败 (${outcome.failedPackages.size}): ${outcome.failedPackages.joinToString(", ")}"
                 } else {
@@ -891,7 +895,7 @@ class DualRouteVpnService : VpnService() {
                     running = true,
                     statusText = status,
                     managedAppCount = actualCount,
-                    appliedManagedPackages = outcome.managedPackages,
+                    appliedManagedPackages = activeTunState.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
                     pendingAllowlistConfirmation = null,
                     lastApplyFeedback = if (emitUserFeedback) {
@@ -914,15 +918,18 @@ class DualRouteVpnService : VpnService() {
             }
             is TunHandoverOutcome.PreservedExisting -> {
                 // Establish/allowlist failed BEFORE Android replaced the old TUN:
-                // Old TUN, old allowlist, old Native rules, old DNS, and old connections remain 100% untouched!
-                tunPfd = outcome.activeTun
-                managedPackages = outcome.managedPackages
-                val count = outcome.managedPackages.size
+                // Old TUN, old allowlist, old blackhole state, old Native rules, and old DNS remain 100% untouched!
+                val count = activeTunState.managedPackages.size
+                val preservedStatus = if (activeTunState.inBlackhole) {
+                    "引擎异常 · 已保持黑洞隔离 ($count 应用)"
+                } else {
+                    "运行中 · 保留原接管 ($count 应用)，新配置未生效"
+                }
                 _uiState.value = _uiState.value.copy(
                     running = true,
-                    statusText = "运行中 · 保留原接管 ($count 应用)，新配置未生效",
+                    statusText = preservedStatus,
                     managedAppCount = count,
-                    appliedManagedPackages = outcome.managedPackages,
+                    appliedManagedPackages = activeTunState.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
                     pendingAllowlistConfirmation = null,
                     lastApplyFeedback = if (emitUserFeedback) {
@@ -938,21 +945,19 @@ class DualRouteVpnService : VpnService() {
                     pendingConfigRestart = true,
                     pendingConfigRestartReason = "新配置未生效，点击重试",
                 )
-                updateNotification("运行中 · 保留原接管 ($count 应用)")
+                updateNotification(if (activeTunState.inBlackhole) "引擎异常 · 已保持隔离防泄漏 ($count 应用)" else "运行中 · 保留原接管 ($count 应用)")
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
             }
             is TunHandoverOutcome.FailClosedBlackhole -> {
-                // Android ALREADY handed over routes to newTun, but native engine failed to start.
-                // Hold newTun open as a fail-closed blackhole so protected apps NEVER leak to system default route.
-                tunPfd = outcome.blackholeTun
-                managedPackages = outcome.managedPackages
-                failClosedBlackhole = true
-                val count = outcome.managedPackages.size
+                // Android ALREADY handed over routes to newTun (B), but native engine failed to start.
+                // activeTunState now holds (newTun, B, inBlackhole=true) as the single source of truth,
+                // so any subsequent request (e.g. B -> A) compares against B and enforces confirmation & protection.
+                val count = activeTunState.managedPackages.size
                 _uiState.value = _uiState.value.copy(
                     running = true,
                     statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
                     managedAppCount = count,
-                    appliedManagedPackages = outcome.managedPackages,
+                    appliedManagedPackages = activeTunState.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
                     pendingAllowlistConfirmation = null,
                     lastApplyFeedback = if (emitUserFeedback) {
@@ -1033,7 +1038,7 @@ class DualRouteVpnService : VpnService() {
         latestSnapshot = snap
         latestUnderlying = underlying
         pushNetworksToNative(snap)
-        if (tunPfd != null) {
+        if (activeTunState.hasActiveTun) {
             val handles = underlying.map { it.networkHandle }
             if (handles != lastUnderlyingHandles) {
                 lastUnderlyingHandles = handles
@@ -1363,9 +1368,8 @@ class DualRouteVpnService : VpnService() {
 
     private fun closeTunAndEngine() {
         runCatching { NativeEngine.nativeStop() }
-        runCatching { tunPfd?.close() }
-        tunPfd = null
-        failClosedBlackhole = false
+        runCatching { activeTunState.tun?.close() }
+        activeTunState = ActiveTunState()
     }
 
     private fun stopAllLocked(stopSelfNow: Boolean) {

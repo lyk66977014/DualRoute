@@ -9,6 +9,19 @@ package com.dualroute.app.vpn
  * - Holds the newly established TUN open as a fail-closed blackhole if the native engine fails
  *   to start after Android has already switched routing to the new TUN (closing the obsolete old TUN).
  */
+/**
+ * Single source of truth for the live Android TUN interface currently established by VpnService.
+ * Tracks the exact allowlist installed on the active OS TUN (including FailClosedBlackhole),
+ * completely decoupled from whether the Go native engine succeeded in starting on top of it.
+ */
+internal data class ActiveTunState<T>(
+    val tun: T? = null,
+    val managedPackages: Set<String> = emptySet(),
+    val inBlackhole: Boolean = false,
+) {
+    val hasActiveTun: Boolean get() = tun != null
+}
+
 internal sealed class TunAttemptResult<out T> {
     data class Established<T>(
         val tun: T,
@@ -50,6 +63,33 @@ internal sealed class TunHandoverOutcome<out T> {
 }
 
 internal object TunHandoverCoordinator {
+    /**
+     * Pure state reducer advancing [ActiveTunState] from a [TunHandoverOutcome].
+     * Guarantees confirmation gate and protected-old-member checks always observe the exact
+     * allowlist currently held by Android's live TUN interface (including FailClosedBlackhole).
+     */
+    fun <T> applyOutcome(
+        current: ActiveTunState<T>,
+        outcome: TunHandoverOutcome<T>,
+    ): ActiveTunState<T> = when (outcome) {
+        is TunHandoverOutcome.Active -> ActiveTunState(
+            tun = outcome.activeTun,
+            managedPackages = outcome.managedPackages,
+            inBlackhole = false,
+        )
+        is TunHandoverOutcome.PreservedExisting -> ActiveTunState(
+            tun = outcome.activeTun,
+            managedPackages = outcome.managedPackages,
+            inBlackhole = current.inBlackhole,
+        )
+        is TunHandoverOutcome.FailClosedBlackhole -> ActiveTunState(
+            tun = outcome.blackholeTun,
+            managedPackages = outcome.managedPackages,
+            inBlackhole = true,
+        )
+        is TunHandoverOutcome.InitialFailed -> ActiveTunState()
+    }
+
     /**
      * Checks whether any previously protected package that is STILL required in [requestedPackages]
      * failed to be added to the replacement VPN allowlist.
