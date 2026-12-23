@@ -35,6 +35,7 @@ import java.nio.file.StandardCopyOption
 enum class EncryptedStoreStatus {
     EMPTY,
     READY,
+    BACKUP_READ_ONLY,
     KEY_UNAVAILABLE,
     CIPHERTEXT_UNREADABLE,
 }
@@ -46,7 +47,8 @@ data class EncryptedStoreHealth(
 ) {
     val isLocked: Boolean
         get() = status == EncryptedStoreStatus.KEY_UNAVAILABLE ||
-            status == EncryptedStoreStatus.CIPHERTEXT_UNREADABLE
+            status == EncryptedStoreStatus.CIPHERTEXT_UNREADABLE ||
+            status == EncryptedStoreStatus.BACKUP_READ_ONLY
 }
 
 class ProxyStoreLockedException(
@@ -273,7 +275,12 @@ class ProxyNodeStore internal constructor(
             return
         }
         val hasKeyError = sharedState.storeErrors.values.any { it.first == EncryptedStoreStatus.KEY_UNAVAILABLE }
-        val status = if (hasKeyError) EncryptedStoreStatus.KEY_UNAVAILABLE else EncryptedStoreStatus.CIPHERTEXT_UNREADABLE
+        val hasUnreadable = sharedState.storeErrors.values.any { it.first == EncryptedStoreStatus.CIPHERTEXT_UNREADABLE }
+        val status = when {
+            hasKeyError -> EncryptedStoreStatus.KEY_UNAVAILABLE
+            hasUnreadable -> EncryptedStoreStatus.CIPHERTEXT_UNREADABLE
+            else -> EncryptedStoreStatus.BACKUP_READ_ONLY
+        }
         val firstMsg = sharedState.storeErrors.values.firstOrNull { it.first == status }?.second
             ?: sharedState.storeErrors.values.first().second
         sharedState.healthFlow.value = EncryptedStoreHealth(
@@ -621,15 +628,29 @@ class ProxyNodeStore internal constructor(
 
         if (hasBak) {
             try {
-                val plain = aead.decrypt(bak.readBytes(), aad).toString(StandardCharsets.UTF_8)
+                val bakBytes = bak.readBytes()
+                val plain = aead.decrypt(bakBytes, aad).toString(StandardCharsets.UTF_8)
                 val decoded = decoder(plain)
-                // Restore primary file from the last intact backup so subsequent reads succeed.
-                runCatching {
-                    val tmp = File(baseDir, "${target.name}.recover.tmp")
-                    writeFileDurable(tmp, bak.readBytes())
-                    atomicReplace(tmp, target)
+                // Attempt to repair primary file from the last intact backup.
+                // CRITICAL: If primary repair fails, enter BACKUP_READ_ONLY (write-locked) so a
+                // subsequent write can NEVER snapshot the still-corrupt primary over the only valid `.bak`.
+                val repairTmp = File(baseDir, "${target.name}.recover.tmp")
+                val repairOk = runCatching {
+                    writeFileDurable(repairTmp, bakBytes)
+                    atomicReplace(repairTmp, target)
+                    // Verify the restored primary decrypts cleanly before lifting the read-only guard.
+                    aead.decrypt(target.readBytes(), aad)
+                }.onFailure { err ->
+                    runCatching { if (repairTmp.exists()) repairTmp.delete() }
+                    onLogError("Primary '${target.name}' repair from valid backup failed: ${err.message}")
+                }.isSuccess
+
+                if (repairOk) {
+                    recordStoreSuccessLocked(storeKey)
+                } else {
+                    val msg = "主密文（${target.name}）损坏且自动修复失败；已从唯一有效备份只读恢复并阻止写入覆盖，请点击重试修复"
+                    recordStoreFailureLocked(storeKey, EncryptedStoreStatus.BACKUP_READ_ONLY, msg)
                 }
-                recordStoreSuccessLocked(storeKey)
                 return decoded
             } catch (bakErr: Throwable) {
                 onLogError("Backup encrypted file '${bak.name}' also unreadable: ${bakErr.message}")
@@ -681,22 +702,40 @@ class ProxyNodeStore internal constructor(
     /**
      * Durable, recoverable atomic write:
      * 1) Encrypt and write full new ciphertext to `<target>.tmp` with `fsync`.
-     * 2) Snapshot the existing complete `target` into `<target>.bak` (via `.bak.tmp` + `fsync` + atomic move).
+     * 2) Only if existing `target` passes AEAD decryption verification, snapshot it into `<target>.bak`
+     *    (via `.bak.tmp` + `fsync` + atomic move). Never overwrite a valid `.bak` with unverified/corrupt bytes.
      * 3) Atomically replace `target` with `<target>.tmp`.
      * If interrupted at any step, either `target` or `<target>.bak` retains the last complete valid ciphertext.
      */
     private fun writeAtomicEncrypted(target: File, plain: ByteArray, aad: ByteArray) {
-        val cipherBytes = getAead().encrypt(plain, aad)
+        val aead = getAead()
+        val cipherBytes = aead.encrypt(plain, aad)
         val tmp = File(baseDir, "${target.name}.tmp")
         val bak = backupFileOf(target)
         val bakTmp = File(baseDir, "${target.name}.bak.tmp")
         try {
             writeFileDurable(tmp, cipherBytes)
             if (target.exists() && target.length() > 0L) {
-                writeFileDurable(bakTmp, target.readBytes())
-                atomicReplace(bakTmp, bak)
+                val existingBytes = target.readBytes()
+                val primaryVerified = runCatching { aead.decrypt(existingBytes, aad) }.isSuccess
+                if (primaryVerified) {
+                    writeFileDurable(bakTmp, existingBytes)
+                    atomicReplace(bakTmp, bak)
+                } else {
+                    onLogWarn("Refusing to overwrite '${bak.name}' with unverified primary '${target.name}'")
+                    if (bak.exists()) {
+                        throw ProxyStoreLockedException(
+                            EncryptedStoreStatus.BACKUP_READ_ONLY,
+                            "主密文（${target.name}）校验异常，已保护现有有效备份并阻止覆盖，请点击重试修复",
+                        )
+                    }
+                }
             }
             atomicReplace(tmp, target)
+        } catch (e: ProxyStoreLockedException) {
+            runCatching { if (tmp.exists()) tmp.delete() }
+            runCatching { if (bakTmp.exists()) bakTmp.delete() }
+            throw e
         } catch (e: Throwable) {
             runCatching { if (tmp.exists()) tmp.delete() }
             runCatching { if (bakTmp.exists()) bakTmp.delete() }

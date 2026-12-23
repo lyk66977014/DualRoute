@@ -255,6 +255,96 @@ class P1KeystoreVaultTest {
         assertEquals(EncryptedStoreStatus.READY, recoveredStore.storeHealthFlow.value.status)
     }
 
+    @Test
+    fun corruptPrimary_validBackup_repairFails_preservesOnlyValidBakAcrossAllThreeStores() = runBlocking {
+        val dir = tempDir.newFolder("vault_bak_guard")
+        val backend = ControllableBackend()
+        var failAllAtomicMoves = false
+
+        fun newStore() = ProxyNodeStore(
+            baseDir = dir,
+            cryptoBackend = backend,
+            sharedState = ProxyNodeStore.StoreRuntimeState(),
+            atomicReplace = { src, dst ->
+                if (failAllAtomicMoves) {
+                    throw IOException("simulated disk write failure on ${dst.name}")
+                }
+                defaultAtomicFileReplace(src, dst)
+            },
+            onLogWarn = {},
+            onLogError = {},
+        )
+
+        // 1) Write v1 then v2 across ALL THREE stores so `.bak` holds valid v1 and primary holds v1+v2.
+        val initStore = newStore()
+        initStore.saveNode(sampleNode("n_v1"))
+        initStore.saveNode(sampleNode("n_v2"))
+        initStore.saveSubscription(sampleSub("s_v1"))
+        initStore.saveSubscription(sampleSub("s_v2"))
+        initStore.saveGroup(sampleGroup("g_v1"))
+        initStore.saveGroup(sampleGroup("g_v2"))
+
+        val nodesBak = File(dir, "${ProxyNodeStore.STORE_FILE_NAME}.bak")
+        val subsBak = File(dir, "${ProxyNodeStore.SUBS_FILE_NAME}.bak")
+        val groupsBak = File(dir, "${ProxyNodeStore.GROUPS_FILE_NAME}.bak")
+        val origNodesBakBytes = nodesBak.readBytes()
+        val origSubsBakBytes = subsBak.readBytes()
+        val origGroupsBakBytes = groupsBak.readBytes()
+
+        // 2) Corrupt all three primary files (non-empty garbage) AND inject disk failure on repair move.
+        val corruptBytes = "CORRUPT_PRIMARY_DATA".toByteArray()
+        File(dir, ProxyNodeStore.STORE_FILE_NAME).writeBytes(corruptBytes)
+        File(dir, ProxyNodeStore.SUBS_FILE_NAME).writeBytes(corruptBytes)
+        File(dir, ProxyNodeStore.GROUPS_FILE_NAME).writeBytes(corruptBytes)
+        failAllAtomicMoves = true
+
+        // 3) Reload: `.bak` decrypts cleanly, repair fails -> enters BACKUP_READ_ONLY (write-locked)!
+        val readOnlyStore = newStore()
+        assertEquals(listOf("n_v1"), readOnlyStore.currentNodes().map { it.id })
+        assertEquals(listOf("s_v1"), readOnlyStore.currentSubscriptions().map { it.id })
+        assertEquals(listOf("g_v1"), readOnlyStore.currentGroups().map { it.id })
+        assertEquals(EncryptedStoreStatus.BACKUP_READ_ONLY, readOnlyStore.storeHealthFlow.value.status)
+        assertTrue(readOnlyStore.storeHealthFlow.value.isLocked)
+
+        // 4) Subsequent save attempts MUST be blocked and NEVER overwrite the only valid `.bak`!
+        assertLockedThrows { readOnlyStore.saveNode(sampleNode("n_v3")) }
+        assertLockedThrows { readOnlyStore.saveSubscription(sampleSub("s_v3")) }
+        assertLockedThrows { readOnlyStore.saveGroup(sampleGroup("g_v3")) }
+        assertArrayEquals(origNodesBakBytes, nodesBak.readBytes())
+        assertArrayEquals(origSubsBakBytes, subsBak.readBytes())
+        assertArrayEquals(origGroupsBakBytes, groupsBak.readBytes())
+
+        // 5) Once disk fault clears, retryUnlock repairs all three primaries and restores READY state.
+        failAllAtomicMoves = false
+        val retryRes = readOnlyStore.retryUnlock()
+        assertTrue(retryRes.isSuccess)
+        assertEquals(EncryptedStoreStatus.READY, readOnlyStore.storeHealthFlow.value.status)
+        assertFalse(readOnlyStore.storeHealthFlow.value.isLocked)
+
+        // Subsequent writes now succeed cleanly!
+        readOnlyStore.saveNode(sampleNode("n_v3"))
+        assertEquals(listOf("n_v1", "n_v3"), readOnlyStore.currentNodes().map { it.id })
+    }
+
+    @Test
+    fun legacyLocalCiphertextCompatibility_decryptsExistingCiphertextCleanly() = runBlocking {
+        val dir = tempDir.newFolder("vault_legacy")
+        val legacyAead = FakeAead(keyByte = 0x33)
+        val legacyBackend = ControllableBackend(aead = legacyAead)
+
+        val legacyWriter = ProxyNodeStore(dir, legacyBackend, ProxyNodeStore.StoreRuntimeState(), onLogWarn = {}, onLogError = {})
+        legacyWriter.saveNode(sampleNode("legacy_n1"))
+        legacyWriter.saveSubscription(sampleSub("legacy_s1"))
+        legacyWriter.saveGroup(sampleGroup("legacy_g1"))
+
+        // Reopen with same legacy local keyset material -> must read all three stores cleanly without re-keying.
+        val reader = ProxyNodeStore(dir, legacyBackend, ProxyNodeStore.StoreRuntimeState(), onLogWarn = {}, onLogError = {})
+        assertEquals(listOf("legacy_n1"), reader.currentNodes().map { it.id })
+        assertEquals(listOf("legacy_s1"), reader.currentSubscriptions().map { it.id })
+        assertEquals(listOf("legacy_g1"), reader.currentGroups().map { it.id })
+        assertEquals(EncryptedStoreStatus.READY, reader.storeHealthFlow.value.status)
+    }
+
     private suspend fun assertLockedThrows(block: suspend () -> Unit) {
         try {
             block()

@@ -381,9 +381,14 @@ private fun DualRouteApp(
 
     LaunchedEffect(storeHealth.status, storeHealth.message) {
         if (storeHealth.isLocked) {
+            val actionText = if (storeHealth.status == com.dualroute.app.data.EncryptedStoreStatus.BACKUP_READ_ONLY) {
+                "重试修复"
+            } else {
+                "重试解锁"
+            }
             val res = snackbarHostState.showSnackbar(
                 message = storeHealth.message ?: "加密节点仓库暂不可用，已保护原有密文并阻止覆盖",
-                actionLabel = "重试解锁",
+                actionLabel = actionText,
                 duration = androidx.compose.material3.SnackbarDuration.Long,
             )
             if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
@@ -392,7 +397,7 @@ private fun DualRouteApp(
                     onRestartToApply()
                     snackbarHostState.showSnackbar("加密仓库已重新解锁并恢复配置")
                 } else {
-                    snackbarHostState.showSnackbar(retryRes.exceptionOrNull()?.message ?: "重试解锁失败，原有密文已保留")
+                    snackbarHostState.showSnackbar(retryRes.exceptionOrNull()?.message ?: "重试失败，原有密文与备份已保留")
                 }
             }
         }
