@@ -86,13 +86,15 @@
             android:label="@string/widget_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.dualroute.app.widget.ACTION_TOGGLE_VPN" />
-                <action android:name="com.dualroute.app.widget.ACTION_REFRESH" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/dualroute_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".widget.DualRouteWidgetActionReceiver"
+            android:exported="false" />
 
         <activity
             android:name=".widget.DualRouteWidgetConfigActivity"

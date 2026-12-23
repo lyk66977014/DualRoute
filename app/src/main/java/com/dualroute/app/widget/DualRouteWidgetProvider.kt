@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.VpnService
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
@@ -16,11 +15,6 @@ import com.dualroute.app.vpn.DualRouteVpnService
 import com.dualroute.app.vpn.ServiceUiState
 
 class DualRouteWidgetProvider : AppWidgetProvider() {
-
-    companion object {
-        const val ACTION_TOGGLE_VPN = "com.dualroute.app.widget.ACTION_TOGGLE_VPN"
-        const val ACTION_REFRESH = "com.dualroute.app.widget.ACTION_REFRESH"
-    }
 
     override fun onUpdate(
         context: Context,
@@ -42,34 +36,6 @@ class DualRouteWidgetProvider : AppWidgetProvider() {
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         for (id in appWidgetIds) {
             DualRouteWidgetPrefs.delete(context, id)
-        }
-    }
-
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_TOGGLE_VPN -> {
-                val running = DualRouteVpnService.uiState.value.running
-                if (running) {
-                    DualRouteVpnService.stop(context.applicationContext)
-                } else {
-                    val consent = VpnService.prepare(context.applicationContext)
-                    if (consent == null) {
-                        DualRouteVpnService.start(context.applicationContext)
-                    } else {
-                        val launch = Intent(context, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(launch)
-                    }
-                }
-                DualRouteWidgetUpdater.requestUpdate(context.applicationContext)
-            }
-            ACTION_REFRESH -> {
-                if (DualRouteVpnService.uiState.value.running) {
-                    DualRouteVpnService.probeExitIps(context.applicationContext)
-                }
-                DualRouteWidgetUpdater.requestUpdate(context.applicationContext)
-            }
         }
     }
 }
@@ -248,7 +214,8 @@ object DualRouteWidgetUpdater {
         val togglePi = PendingIntent.getBroadcast(
             context,
             3002,
-            Intent(context, DualRouteWidgetProvider::class.java).setAction(DualRouteWidgetProvider.ACTION_TOGGLE_VPN),
+            Intent(context, DualRouteWidgetActionReceiver::class.java)
+                .setAction(DualRouteWidgetActionReceiver.ACTION_TOGGLE_VPN),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         rv.setOnClickPendingIntent(R.id.widget_btn_toggle, togglePi)
@@ -256,7 +223,8 @@ object DualRouteWidgetUpdater {
         val refreshPi = PendingIntent.getBroadcast(
             context,
             3003,
-            Intent(context, DualRouteWidgetProvider::class.java).setAction(DualRouteWidgetProvider.ACTION_REFRESH),
+            Intent(context, DualRouteWidgetActionReceiver::class.java)
+                .setAction(DualRouteWidgetActionReceiver.ACTION_REFRESH),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         rv.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshPi)
