@@ -67,12 +67,26 @@ data class WidgetProxySummary(
     val badge: String = "关闭",
 )
 
+data class AllowlistConfirmationRequest(
+    val requestId: Long,
+    val targetManagedPackages: Set<String>,
+    val appliedManagedPackages: Set<String>,
+)
+
+data class ConfigApplyFeedback(
+    val id: Long,
+    val success: Boolean,
+    val message: String,
+)
+
 data class ServiceUiState(
     val running: Boolean = false,
     val statusText: String = "未运行",
     val managedAppCount: Int = 0,
     val appliedManagedPackages: Set<String> = emptySet(),
     val isSystemLockdownEnabled: Boolean = false,
+    val pendingAllowlistConfirmation: AllowlistConfirmationRequest? = null,
+    val lastApplyFeedback: ConfigApplyFeedback? = null,
     val lastError: String? = null,
     val pendingConfigRestart: Boolean = false,
     val pendingConfigRestartReason: String? = null,
@@ -80,6 +94,41 @@ data class ServiceUiState(
     val stats: EngineStatsUi = EngineStatsUi(),
     val widgetProxySummary: WidgetProxySummary = WidgetProxySummary(),
 )
+
+internal sealed class AllowlistGateDecision {
+    data object ApplyInPlace : AllowlistGateDecision()
+    data object ProceedAllowlistChange : AllowlistGateDecision()
+    data class RequireConfirmation(val targetManagedPackages: Set<String>) : AllowlistGateDecision()
+}
+
+/**
+ * Pure, service-authoritative gate that validates allowlist changes against the ACTUAL
+ * currently-applied managed set and LIVE `VpnService.isLockdownEnabled` status.
+ */
+internal object AllowlistConfirmationGate {
+    fun evaluate(
+        actualAppliedManaged: Set<String>,
+        preparedManaged: Set<String>,
+        hasActiveTun: Boolean,
+        inBlackhole: Boolean,
+        liveSystemLockdownEnabled: Boolean,
+        confirmedTargetPackages: Set<String>?,
+        confirmedLockdownEnabled: Boolean?,
+    ): AllowlistGateDecision {
+        val allowlistChanged = preparedManaged != actualAppliedManaged
+        if (!allowlistChanged && (preparedManaged.isEmpty() || (hasActiveTun && !inBlackhole))) {
+            return AllowlistGateDecision.ApplyInPlace
+        }
+        if (allowlistChanged && !liveSystemLockdownEnabled) {
+            val targetMatches = confirmedTargetPackages != null && confirmedTargetPackages == preparedManaged
+            val lockdownStillValid = confirmedLockdownEnabled == false
+            if (!targetMatches || !lockdownStillValid) {
+                return AllowlistGateDecision.RequireConfirmation(preparedManaged)
+            }
+        }
+        return AllowlistGateDecision.ProceedAllowlistChange
+    }
+}
 
 internal data class AppliedRuntimeSnapshot(
     val rules: Map<String, AppRoutingRule> = emptyMap(),
@@ -252,8 +301,11 @@ class DualRouteVpnService : VpnService() {
         const val ACTION_PROBE_EXIT_IP = "com.dualroute.app.PROBE_EXIT_IP"
         const val ACTION_PROBE_PROXIES = "com.dualroute.app.PROBE_PROXIES"
         const val ACTION_PROBE_GROUP = "com.dualroute.app.PROBE_GROUP"
+        const val ACTION_REFRESH_LOCKDOWN = "com.dualroute.app.REFRESH_LOCKDOWN"
         const val EXTRA_GROUP_ID = "group_id"
         const val EXTRA_USER_RESTART = "user_restart"
+        const val EXTRA_CONFIRMED_ALLOWLIST = "confirmed_allowlist"
+        const val EXTRA_CONFIRMED_LOCKDOWN = "confirmed_lockdown"
         const val ACTION_REFRESH_WIFI_SSID = "com.dualroute.app.REFRESH_WIFI_SSID"
 
         private const val TAG = "DualRouteVpn"
@@ -274,9 +326,25 @@ class DualRouteVpnService : VpnService() {
         val uiState: StateFlow<ServiceUiState> = _uiState.asStateFlow()
 
         private val _uiVisible = MutableStateFlow(false)
+        private val confirmReqSeq = java.util.concurrent.atomic.AtomicLong(0L)
+        private val applyFeedbackSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
         fun setUiVisible(visible: Boolean) {
             _uiVisible.value = visible
+        }
+
+        fun refreshLockdownState(context: Context) {
+            if (_uiState.value.running) {
+                context.startService(
+                    Intent(context, DualRouteVpnService::class.java).setAction(ACTION_REFRESH_LOCKDOWN)
+                )
+            }
+        }
+
+        fun dismissAllowlistConfirmation() {
+            if (_uiState.value.pendingAllowlistConfirmation != null) {
+                _uiState.value = _uiState.value.copy(pendingAllowlistConfirmation = null)
+            }
         }
 
         fun start(context: Context) {
@@ -302,19 +370,27 @@ class DualRouteVpnService : VpnService() {
         }
 
         fun markConfigPendingRestart(reason: String? = null) {
-            _uiState.value = applyPendingRestartMark(_uiState.value, reason)
+            val marked = applyPendingRestartMark(_uiState.value, reason)
+            _uiState.value = marked.copy(pendingAllowlistConfirmation = null)
         }
 
-        fun restartToApplyConfig(context: Context) {
+        fun restartToApplyConfig(
+            context: Context,
+            confirmedAllowlist: Set<String>? = null,
+            confirmedLockdownEnabled: Boolean? = null,
+        ) {
             if (_uiState.value.running) {
-                _uiState.value = _uiState.value.copy(statusText = "正在重启应用最新配置...")
-                context.startService(
-                    Intent(context, DualRouteVpnService::class.java)
-                        .setAction(ACTION_RELOAD)
-                        .putExtra(EXTRA_USER_RESTART, true)
-                )
+                val intent = Intent(context, DualRouteVpnService::class.java)
+                    .setAction(ACTION_RELOAD)
+                    .putExtra(EXTRA_USER_RESTART, true)
+                if (confirmedAllowlist != null) {
+                    intent.putStringArrayListExtra(EXTRA_CONFIRMED_ALLOWLIST, ArrayList(confirmedAllowlist))
+                    intent.putExtra(EXTRA_CONFIRMED_LOCKDOWN, confirmedLockdownEnabled ?: false)
+                }
+                context.startService(intent)
             } else {
                 _uiState.value = clearPendingRestartMark(_uiState.value)
+                    .copy(pendingAllowlistConfirmation = null)
             }
         }
 
@@ -461,8 +537,26 @@ class DualRouteVpnService : VpnService() {
             }
             ACTION_RELOAD -> {
                 val userRestart = intent.getBooleanExtra(EXTRA_USER_RESTART, false)
+                val confirmedList = intent.getStringArrayListExtra(EXTRA_CONFIRMED_ALLOWLIST)?.toSet()
+                val confirmedLockdown = if (confirmedList != null) {
+                    intent.getBooleanExtra(EXTRA_CONFIRMED_LOCKDOWN, false)
+                } else {
+                    null
+                }
                 scope.launch {
-                    serviceMutex.withLock { applyPolicyReload(userRestart = userRestart) }
+                    serviceMutex.withLock {
+                        applyPolicyReload(
+                            userRestart = userRestart,
+                            confirmedAllowlist = confirmedList,
+                            confirmedLockdownEnabled = confirmedLockdown,
+                        )
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_REFRESH_LOCKDOWN -> {
+                if (_uiState.value.running) {
+                    _uiState.value = _uiState.value.copy(isSystemLockdownEnabled = readLockdownEnabled())
                 }
                 return START_STICKY
             }
@@ -582,15 +676,49 @@ class DualRouteVpnService : VpnService() {
         scheduleInitialConnectivityProbe()
     }
 
-    private suspend fun applyPolicyReload(userRestart: Boolean = false) {
+    private suspend fun applyPolicyReload(
+        userRestart: Boolean = false,
+        confirmedAllowlist: Set<String>? = null,
+        confirmedLockdownEnabled: Boolean? = null,
+    ) {
         val prev = appliedSnapshot
         val prepared = buildPreparedSnapshot()
+        val liveLockdown = readLockdownEnabled()
 
         val storeHealth = nodeStore.storeHealthFlow.value
         val vaultWarning = if (prepared.proxyFeatureEnabled && storeHealth.isLocked) {
             storeHealth.message ?: "加密节点仓库暂不可用，代理绑定保持失败关闭，请重试解锁"
         } else {
             null
+        }
+
+        // Authoritative service-side allowlist gate: compares ACTUAL currently-applied managed set
+        // against prepared managed set with LIVE isLockdownEnabled() before touching TUN or Native.
+        val gate = AllowlistConfirmationGate.evaluate(
+            actualAppliedManaged = prev.managedPackages,
+            preparedManaged = prepared.rules.keys,
+            hasActiveTun = tunPfd != null,
+            inBlackhole = failClosedBlackhole,
+            liveSystemLockdownEnabled = liveLockdown,
+            confirmedTargetPackages = confirmedAllowlist,
+            confirmedLockdownEnabled = confirmedLockdownEnabled,
+        )
+
+        if (gate is AllowlistGateDecision.RequireConfirmation) {
+            _uiState.value = _uiState.value.copy(
+                isSystemLockdownEnabled = liveLockdown,
+                pendingAllowlistConfirmation = AllowlistConfirmationRequest(
+                    requestId = confirmReqSeq.incrementAndGet(),
+                    targetManagedPackages = gate.targetManagedPackages,
+                    appliedManagedPackages = prev.managedPackages,
+                ),
+            )
+            return
+        }
+
+        // Clear any superseded confirmation prompt once gate approves proceeding.
+        if (_uiState.value.pendingAllowlistConfirmation != null) {
+            _uiState.value = _uiState.value.copy(pendingAllowlistConfirmation = null)
         }
 
         // Case 1: User removed all managed apps -> enter zero-overhead standby cleanly.
@@ -603,7 +731,13 @@ class DualRouteVpnService : VpnService() {
                 statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
                 managedAppCount = 0,
                 appliedManagedPackages = emptySet(),
-                isSystemLockdownEnabled = readLockdownEnabled(),
+                isSystemLockdownEnabled = liveLockdown,
+                pendingAllowlistConfirmation = null,
+                lastApplyFeedback = if (userRestart) {
+                    ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, "已应用配置：当前 0 个受管应用，进入零拦截待机")
+                } else {
+                    _uiState.value.lastApplyFeedback
+                },
                 lastError = vaultWarning,
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
@@ -614,10 +748,8 @@ class DualRouteVpnService : VpnService() {
             return
         }
 
-        val allowlistChanged = prepared.rules.keys != prev.managedPackages || tunPfd == null || failClosedBlackhole
-
         // Case 2: Allowlist UNCHANGED -> apply atomically inside the existing TUN (0ms gap, no establish()).
-        if (!allowlistChanged) {
+        if (gate is AllowlistGateDecision.ApplyInPlace) {
             val dnsChanged = prev.wifiDnsMode != prepared.wifiDnsMode ||
                 prev.wifiCustomDns != prepared.wifiCustomDns ||
                 prev.cellularDnsMode != prepared.cellularDnsMode ||
@@ -645,8 +777,14 @@ class DualRouteVpnService : VpnService() {
             _uiState.value = _uiState.value.copy(
                 managedAppCount = appliedSnapshot.managedPackages.size,
                 appliedManagedPackages = appliedSnapshot.managedPackages,
-                isSystemLockdownEnabled = readLockdownEnabled(),
+                isSystemLockdownEnabled = liveLockdown,
+                pendingAllowlistConfirmation = null,
                 statusText = "运行中 · 已托管 ${appliedSnapshot.managedPackages.size} 个应用，其余应用绕过 VPN",
+                lastApplyFeedback = if (userRestart) {
+                    ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, "已在现有 VPN 内热应用最新配置")
+                } else {
+                    _uiState.value.lastApplyFeedback
+                },
                 lastError = vaultWarning,
                 pendingConfigRestart = false,
                 pendingConfigRestartReason = null,
@@ -659,7 +797,7 @@ class DualRouteVpnService : VpnService() {
 
         // Case 3: Allowlist CHANGED -> strictly transactional handover!
         // DO NOT touch Native rules, Native DNS, appliedSnapshot, or existing connections until establish() succeeds.
-        establishOrRebuildTun(prepared, extraWarning = vaultWarning)
+        establishOrRebuildTun(prepared, extraWarning = vaultWarning, emitUserFeedback = userRestart)
         DualRouteTileService.requestSync(applicationContext)
         DualRouteWidgetUpdater.requestUpdate(applicationContext)
     }
@@ -673,6 +811,7 @@ class DualRouteVpnService : VpnService() {
     private fun establishOrRebuildTun(
         prepared: AppliedRuntimeSnapshot,
         extraWarning: String? = null,
+        emitUserFeedback: Boolean = false,
     ) {
         val oldPfd = tunPfd
         val oldManaged = appliedSnapshot.managedPackages
@@ -754,6 +893,17 @@ class DualRouteVpnService : VpnService() {
                     managedAppCount = actualCount,
                     appliedManagedPackages = outcome.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
+                    pendingAllowlistConfirmation = null,
+                    lastApplyFeedback = if (emitUserFeedback) {
+                        val msg = if (outcome.failedPackages.isNotEmpty()) {
+                            "已重建 VPN（实际接管 $actualCount 个，${outcome.failedPackages.size} 个添加失败）"
+                        } else {
+                            "已重建 VPN 并应用最新受管名单（$actualCount 个应用）"
+                        }
+                        ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, msg)
+                    } else {
+                        _uiState.value.lastApplyFeedback
+                    },
                     lastError = partialErr,
                     pendingConfigRestart = false,
                     pendingConfigRestartReason = null,
@@ -774,6 +924,16 @@ class DualRouteVpnService : VpnService() {
                     managedAppCount = count,
                     appliedManagedPackages = outcome.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
+                    pendingAllowlistConfirmation = null,
+                    lastApplyFeedback = if (emitUserFeedback) {
+                        ConfigApplyFeedback(
+                            applyFeedbackSeq.incrementAndGet(),
+                            false,
+                            "重建 VPN 失败，已保留原配置与接管：${outcome.errorMessage}",
+                        )
+                    } else {
+                        _uiState.value.lastApplyFeedback
+                    },
                     lastError = "重建 VPN 失败，已完整保留原规则与原接管：${outcome.errorMessage}",
                     pendingConfigRestart = true,
                     pendingConfigRestartReason = "新配置未生效，点击重试",
@@ -794,6 +954,16 @@ class DualRouteVpnService : VpnService() {
                     managedAppCount = count,
                     appliedManagedPackages = outcome.managedPackages,
                     isSystemLockdownEnabled = readLockdownEnabled(),
+                    pendingAllowlistConfirmation = null,
+                    lastApplyFeedback = if (emitUserFeedback) {
+                        ConfigApplyFeedback(
+                            applyFeedbackSeq.incrementAndGet(),
+                            false,
+                            "原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持黑洞隔离，请重试",
+                        )
+                    } else {
+                        _uiState.value.lastApplyFeedback
+                    },
                     lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
                     pendingConfigRestart = true,
                     pendingConfigRestartReason = "引擎启动失败，点击重试",
@@ -1226,6 +1396,7 @@ class DualRouteVpnService : VpnService() {
             managedAppCount = 0,
             appliedManagedPackages = emptySet(),
             isSystemLockdownEnabled = false,
+            pendingAllowlistConfirmation = null,
             pendingConfigRestart = false,
             pendingConfigRestartReason = null,
             stats = EngineStatsUi(),

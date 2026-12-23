@@ -232,7 +232,14 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onConfigChanged = { reason -> DualRouteVpnService.markConfigPendingRestart(reason) },
-                    onRestartToApply = { DualRouteVpnService.restartToApplyConfig(this) },
+                    onRequestApplyConfig = { confirmedPkgs, confirmedLockdown ->
+                        DualRouteVpnService.restartToApplyConfig(
+                            context = this,
+                            confirmedAllowlist = confirmedPkgs,
+                            confirmedLockdownEnabled = confirmedLockdown,
+                        )
+                    },
+                    onDismissAllowlistConfirm = { DualRouteVpnService.dismissAllowlistConfirmation() },
                     onRequestLocationPerm = {
                         locationPermLauncher.launch(
                             arrayOf(
@@ -262,6 +269,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         DualRouteVpnService.setUiVisible(true)
+        DualRouteVpnService.refreshLockdownState(this)
     }
 
     override fun onStop() {
@@ -336,6 +344,8 @@ private data class RestartBannerState(
     val reason: String? = null,
     val appliedManagedPackages: Set<String> = emptySet(),
     val isSystemLockdownEnabled: Boolean = false,
+    val pendingAllowlistConfirmation: com.dualroute.app.vpn.AllowlistConfirmationRequest? = null,
+    val lastApplyFeedback: com.dualroute.app.vpn.ConfigApplyFeedback? = null,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -345,7 +355,8 @@ private fun DualRouteApp(
     nodeStore: ProxyNodeStore,
     onToggleService: (Boolean) -> Unit,
     onConfigChanged: (String) -> Unit,
-    onRestartToApply: () -> Unit,
+    onRequestApplyConfig: (confirmedPackages: Set<String>?, confirmedLockdown: Boolean?) -> Unit,
+    onDismissAllowlistConfirm: () -> Unit,
     onRequestLocationPerm: () -> Unit,
     onLaunchQrScanner: ((String) -> Unit) -> Unit,
     loadRawInstalledApps: suspend (includeSystemLabels: Boolean, managedPackages: Set<String>) -> List<RawInstalledApp>,
@@ -365,6 +376,8 @@ private fun DualRouteApp(
                     reason = it.pendingConfigRestartReason,
                     appliedManagedPackages = it.appliedManagedPackages,
                     isSystemLockdownEnabled = it.isSystemLockdownEnabled,
+                    pendingAllowlistConfirmation = it.pendingAllowlistConfirmation,
+                    lastApplyFeedback = it.lastApplyFeedback,
                 )
             }
             .distinctUntilChanged()
@@ -375,9 +388,18 @@ private fun DualRouteApp(
             .keys
     }
     val allowlistChanged = restartBanner.running && pendingManagedPackages != restartBanner.appliedManagedPackages
-    var showAllowlistRebuildConfirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // Wait for authoritative service feedback before showing apply result to the user.
+    var lastShownFeedbackId by remember { mutableStateOf(restartBanner.lastApplyFeedback?.id ?: 0L) }
+    LaunchedEffect(restartBanner.lastApplyFeedback?.id) {
+        val fb = restartBanner.lastApplyFeedback ?: return@LaunchedEffect
+        if (fb.id > lastShownFeedbackId) {
+            lastShownFeedbackId = fb.id
+            snackbarHostState.showSnackbar(fb.message)
+        }
+    }
 
     LaunchedEffect(storeHealth.status, storeHealth.message) {
         if (storeHealth.isLocked) {
@@ -394,8 +416,14 @@ private fun DualRouteApp(
             if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
                 val retryRes = nodeStore.retryUnlock()
                 if (retryRes.isSuccess) {
-                    onRestartToApply()
-                    snackbarHostState.showSnackbar("加密仓库已重新解锁并恢复配置")
+                    // Vault recovery ONLY restores encrypted data and preserves any existing pending
+                    // allowlist/config changes without bypassing allowlist confirmation or rebuilding TUN.
+                    if (restartBanner.running) {
+                        onConfigChanged("加密仓库已恢复，请确认应用配置")
+                        snackbarHostState.showSnackbar("加密仓库已恢复（原受管名单保持不变，请点击下方应用生效）")
+                    } else {
+                        snackbarHostState.showSnackbar("加密仓库已恢复")
+                    }
                 } else {
                     snackbarHostState.showSnackbar(retryRes.exceptionOrNull()?.message ?: "重试失败，原有密文与备份已保留")
                 }
@@ -593,17 +621,8 @@ private fun DualRouteApp(
                             }
                             Button(
                                 onClick = {
-                                    if (allowlistChanged && !restartBanner.isSystemLockdownEnabled) {
-                                        showAllowlistRebuildConfirm = true
-                                    } else {
-                                        onRestartToApply()
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar(
-                                                if (allowlistChanged) "已重建 VPN 并应用新受管名单"
-                                                else "已在现有 VPN 内热应用最新配置"
-                                            )
-                                        }
-                                    }
+                                    // Always go through the service-authoritative allowlist & live-lockdown gate.
+                                    onRequestApplyConfig(null, null)
                                 },
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
@@ -1001,14 +1020,15 @@ private fun DualRouteApp(
         }
     }
 
-    if (showAllowlistRebuildConfirm) {
+    val confirmReq = restartBanner.pendingAllowlistConfirmation
+    if (confirmReq != null) {
         AlertDialog(
-            onDismissRequest = { showAllowlistRebuildConfirm = false },
+            onDismissRequest = onDismissAllowlistConfirm,
             icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("确认替换系统 VPN 白名单？") },
             text = {
                 Text(
-                    "受管应用名单已变化，Android 需要重新建立 VPN 接口。\n\n" +
+                    "受管应用名单将从 ${confirmReq.appliedManagedPackages.size} 个变更为 ${confirmReq.targetManagedPackages.size} 个，Android 需要重新建立 VPN 接口。\n\n" +
                         "当前系统未开启「阻止不使用 VPN 的连接」：在重建切换瞬间（由 Android 系统控制），仍应受管的应用（例如禁止联网、仅移动数据）也可能短暂使用系统默认网络。\n\n" +
                         "提示：若仅修改已受管应用的策略、代理节点或 DNS，不会重建 VPN，可在现有 TUN 内零空窗应用。",
                     style = MaterialTheme.typography.bodyMedium,
@@ -1017,16 +1037,15 @@ private fun DualRouteApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        showAllowlistRebuildConfirm = false
-                        onRestartToApply()
-                        scope.launch { snackbarHostState.showSnackbar("已重启 VPN 并应用新受管名单") }
+                        onDismissAllowlistConfirm()
+                        onRequestApplyConfig(confirmReq.targetManagedPackages, false)
                     },
                 ) {
                     Text("确认重启")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAllowlistRebuildConfirm = false }) {
+                TextButton(onClick = onDismissAllowlistConfirm) {
                     Text("取消")
                 }
             },
