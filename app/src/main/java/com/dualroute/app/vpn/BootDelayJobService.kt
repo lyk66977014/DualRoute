@@ -10,18 +10,54 @@ import android.net.VpnService
 import android.os.UserManager
 import android.util.Log
 import com.dualroute.app.data.PolicyStore
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Per-job coroutine lifecycle registry so `onStopJob(params)` cancels ONLY the interrupted job
+ * without poisoning the JobService instance's CoroutineScope for future rescheduled runs.
+ */
+internal class BootJobTaskRegistry(dispatcher: CoroutineDispatcher = Dispatchers.IO) {
+    private val serviceScope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val activeJobs = ConcurrentHashMap<Int, Job>()
+
+    fun launchJob(jobId: Int, block: suspend CoroutineScope.() -> Unit): Job {
+        activeJobs.remove(jobId)?.cancel()
+        val job = serviceScope.launch(block = block)
+        activeJobs[jobId] = job
+        job.invokeOnCompletion {
+            activeJobs.remove(jobId, job)
+        }
+        return job
+    }
+
+    fun cancelJob(jobId: Int): Boolean {
+        val job = activeJobs.remove(jobId) ?: return false
+        job.cancel()
+        return true
+    }
+
+    fun isActive(jobId: Int): Boolean = activeJobs[jobId]?.isActive == true
+
+    fun destroy() {
+        activeJobs.values.forEach { it.cancel() }
+        activeJobs.clear()
+        serviceScope.cancel()
+    }
+}
 
 /**
  * Post-unlock delayed auto-start job scheduled by [BootReceiver].
  *
- * Waiting 15-30 seconds after device unlock lets the modem/roaming SIM, Wi-Fi, and hardware
- * Android Keystore (TEE) finish initializing before DualRoute starts its VPN engine and
- * decrypts proxy credentials, without blocking BroadcastReceiver's ANR budget.
+ * Uses [JobInfo.Builder.setMinimumLatency] so Android schedules the earliest attempt after
+ * 15-30 seconds post-unlock (letting modem/roaming SIM, Wi-Fi, and hardware Keystore settle)
+ * without blocking BroadcastReceiver's ANR budget.
  */
 class BootDelayJobService : JobService() {
 
@@ -41,7 +77,7 @@ class BootDelayJobService : JobService() {
                 .setPersisted(false)
                 .build()
             val res = scheduler.schedule(info)
-            Log.i(TAG, "Scheduled delayed post-unlock auto-start in ${safeDelay}s (result=$res)")
+            Log.i(TAG, "Scheduled earliest post-unlock auto-start in ${safeDelay}s (result=$res)")
         }
 
         fun cancel(context: Context) {
@@ -51,10 +87,11 @@ class BootDelayJobService : JobService() {
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tasks = BootJobTaskRegistry(Dispatchers.IO)
 
     override fun onStartJob(params: JobParameters?): Boolean {
-        scope.launch {
+        val jobId = params?.jobId ?: JOB_ID
+        tasks.launchJob(jobId) {
             var needsReschedule = false
             try {
                 val appCtx = applicationContext
@@ -62,22 +99,22 @@ class BootDelayJobService : JobService() {
                 if (um != null && !um.isUserUnlocked) {
                     Log.w(TAG, "User still locked when boot delay job fired; deferring")
                     needsReschedule = true
-                    return@launch
+                    return@launchJob
                 }
                 val settings = PolicyStore(appCtx).currentSettings()
                 if (!settings.autoStartOnBoot) {
                     Log.i(TAG, "Auto-start disabled before delay elapsed; skipping")
-                    return@launch
+                    return@launchJob
                 }
                 if (DualRouteVpnService.uiState.value.running) {
                     Log.i(TAG, "DualRoute already running; skipping delayed boot start")
-                    return@launch
+                    return@launchJob
                 }
                 if (VpnService.prepare(appCtx) != null) {
                     Log.w(TAG, "Skipping delayed boot auto-start: VPN permission not granted")
-                    return@launch
+                    return@launchJob
                 }
-                Log.i(TAG, "Starting DualRouteVpnService after post-unlock delay (${settings.autoStartDelaySec}s)")
+                Log.i(TAG, "Starting DualRouteVpnService after post-unlock delay (earliest ${settings.autoStartDelaySec}s)")
                 DualRouteVpnService.start(appCtx)
             } catch (e: Exception) {
                 Log.w(TAG, "Delayed boot auto-start failed: ${e.message}")
@@ -89,12 +126,14 @@ class BootDelayJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
-        scope.cancel()
+        val jobId = params?.jobId ?: JOB_ID
+        tasks.cancelJob(jobId)
+        // Do NOT cancel the entire JobService scope; allow subsequent runs on this instance.
         return false
     }
 
     override fun onDestroy() {
-        scope.cancel()
+        tasks.destroy()
         super.onDestroy()
     }
 }

@@ -1,6 +1,11 @@
 package com.dualroute.app.vpn
 
 import com.dualroute.app.data.PolicyStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -41,5 +46,34 @@ class BootDelayAndRestartPolicyTest {
         val cleared = clearPendingRestartMark(marked2)
         assertFalse(cleared.pendingConfigRestart)
         assertNull(cleared.pendingConfigRestartReason)
+    }
+
+    @Test
+    fun bootJobTaskRegistry_cancelsPerJobWithoutPoisoningServiceScopeForReschedule() = runBlocking {
+        val registry = BootJobTaskRegistry(Dispatchers.Default)
+        try {
+            val firstStarted = CompletableDeferred<Unit>()
+            val firstJob = registry.launchJob(BootDelayJobService.JOB_ID) {
+                firstStarted.complete(Unit)
+                delay(60_000)
+            }
+            withTimeout(2_000) { firstStarted.await() }
+            assertTrue(registry.isActive(BootDelayJobService.JOB_ID))
+
+            // Simulate JobScheduler onStopJob() preempting the first run.
+            assertTrue(registry.cancelJob(BootDelayJobService.JOB_ID))
+            firstJob.join()
+            assertTrue(firstJob.isCancelled)
+            assertFalse(registry.isActive(BootDelayJobService.JOB_ID))
+
+            // Same JobService instance receives a rescheduled run -> MUST execute cleanly!
+            val secondCompleted = CompletableDeferred<Boolean>()
+            registry.launchJob(BootDelayJobService.JOB_ID) {
+                secondCompleted.complete(true)
+            }
+            assertTrue(withTimeout(2_000) { secondCompleted.await() })
+        } finally {
+            registry.destroy()
+        }
     }
 }

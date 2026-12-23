@@ -2667,14 +2667,14 @@ private fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "开机自动恢复路由服务",
-                        subtitle = "解锁手机后自动延迟拉起双网路由（等待基带、Wi-Fi 与 Keystore 就绪）",
+                        subtitle = "解锁手机后按设定延迟由系统调度最早尝试拉起（等待基带、Wi-Fi 与 Keystore 就绪）",
                         checked = settings.autoStartOnBoot,
                         onCheckedChange = onToggleAutoStart,
                     )
                     if (settings.autoStartOnBoot) {
                         var delayMenuExpanded by remember { mutableStateOf(false) }
                         val delayLabel = { sec: Int ->
-                            if (sec == PolicyStore.DEFAULT_AUTO_START_DELAY_SEC) "$sec 秒（推荐）" else "$sec 秒"
+                            if (sec == PolicyStore.DEFAULT_AUTO_START_DELAY_SEC) "最早约 $sec 秒（推荐）" else "最早约 $sec 秒"
                         }
                         ExposedDropdownMenuBox(
                             expanded = delayMenuExpanded,
@@ -2686,7 +2686,7 @@ private fun SettingsScreen(
                                 onValueChange = {},
                                 readOnly = true,
                                 singleLine = true,
-                                label = { Text("解锁后延迟拉起时间") },
+                                label = { Text("解锁后最早尝试时间") },
                                 trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = delayMenuExpanded) },
                                 colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
                                 modifier = Modifier

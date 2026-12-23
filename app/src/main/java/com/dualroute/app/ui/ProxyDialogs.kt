@@ -1497,12 +1497,17 @@ private fun ProxyNodeEditorDialog(
                             OutlinedTextField(
                                 value = hy2Ports,
                                 onValueChange = { hy2Ports = it },
-                                label = { Text("端口跳跃") },
+                                label = { Text("端口跳跃（暂不生效）") },
                                 placeholder = { Text("20000-40000") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                        Text(
+                            text = "说明：当前版本为规避上游 Xray 端口跳跃崩溃暂仅直连主端口，订阅原有端口跳跃配置会继续保留。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
                                 value = hy2Obfs,
