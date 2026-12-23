@@ -121,6 +121,7 @@ type RouteDecision struct {
 	Handle      uint64
 	PhysNet     PhysicalNet
 	OutboundID  string
+	OutboundGen uint64
 	NodeID      string
 	PathKey     string
 	DnsMode     string
@@ -181,6 +182,8 @@ type Router struct {
 	proxyFeatureEnabled bool
 	proxyDns            []string
 	outbounds           map[string]Outbound
+	outboundGens        map[string]uint64
+	nextOutboundGen     uint64
 	nodeConfigs         map[string]ProxyNodeConfig
 
 	health *PathHealthMonitor
@@ -208,12 +211,13 @@ type Router struct {
 
 func NewRouter() *Router {
 	r := &Router{
-		rules:       make(map[int]AppPolicyRule),
-		outbounds:   map[string]Outbound{OutboundIDDirect: defaultDirectOutbound},
-		nodeConfigs: make(map[string]ProxyNodeConfig),
-		conns:       make(map[uint64]*TrackedConn),
-		uidStats:    make(map[int]*UidTrafficStats),
-		events:      make([]RouteEvent, 0, 80),
+		rules:        make(map[int]AppPolicyRule),
+		outbounds:    map[string]Outbound{OutboundIDDirect: defaultDirectOutbound},
+		outboundGens: make(map[string]uint64),
+		nodeConfigs:  make(map[string]ProxyNodeConfig),
+		conns:        make(map[uint64]*TrackedConn),
+		uidStats:     make(map[int]*UidTrafficStats),
+		events:       make([]RouteEvent, 0, 80),
 	}
 	r.health = NewPathHealthMonitor(
 		func(kind NetKind, nodeID string) {
@@ -227,14 +231,65 @@ func NewRouter() *Router {
 	return r
 }
 
-func (r *Router) OutboundFor(id string) Outbound {
+// OutboundFor returns the outbound for an explicit ID.
+// Only OutboundIDDirect ("direct") resolves to direct dialing; a missing proxy ID NEVER falls back to direct.
+func (r *Router) OutboundFor(id string) (Outbound, bool) {
+	if id == OutboundIDDirect {
+		return defaultDirectOutbound, true
+	}
+	if id == "" {
+		return nil, false
+	}
 	r.mu.RLock()
 	ob := r.outbounds[id]
 	r.mu.RUnlock()
-	if ob != nil {
-		return ob
+	if ob == nil {
+		return nil, false
 	}
-	return defaultDirectOutbound
+	return ob, true
+}
+
+// OutboundForDecision resolves the outbound authorized by [dec], detecting both deleted
+// and replaced proxy instances across concurrent hot policy updates.
+func (r *Router) OutboundForDecision(dec RouteDecision) (Outbound, string, bool) {
+	if dec.OutboundID == OutboundIDDirect {
+		return defaultDirectOutbound, "", true
+	}
+	if dec.OutboundID == "" {
+		return nil, "proxy_outbound_missing", false
+	}
+	r.mu.RLock()
+	ob := r.outbounds[dec.OutboundID]
+	gen := r.outboundGens[dec.OutboundID]
+	r.mu.RUnlock()
+	if ob == nil {
+		return nil, "proxy_outbound_missing", false
+	}
+	if dec.OutboundGen != 0 && gen != dec.OutboundGen {
+		return nil, "proxy_outbound_replaced", false
+	}
+	return ob, "", true
+}
+
+// ResolveFlowOutbound resolves the authorized outbound for a flow; on miss or hot-reload replacement
+// it increments blocked counters and records a diagnostic DENY event (never falling back to direct).
+func (r *Router) ResolveFlowOutbound(
+	protoLabel string,
+	uid, policy int,
+	dec RouteDecision,
+	targetAddr string,
+) (Outbound, bool) {
+	ob, failReason, ok := r.OutboundForDecision(dec)
+	if !ok || ob == nil {
+		if failReason == "" {
+			failReason = "proxy_outbound_missing"
+		}
+		r.blockedFlows.Add(1)
+		r.recordUidBlocked(uid)
+		r.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", failReason)
+		return nil, false
+	}
+	return ob, true
 }
 
 func (r *Router) PhysicalNetForKind(kind NetKind) (PhysicalNet, bool) {
@@ -303,12 +358,18 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 		for id, ob := range r.outbounds {
 			prevOutbounds[id] = ob
 		}
+		prevGens := make(map[string]uint64, len(r.outboundGens))
+		for id, g := range r.outboundGens {
+			prevGens[id] = g
+		}
 		r.mu.RUnlock()
 
 		newOutbounds := map[string]Outbound{OutboundIDDirect: defaultDirectOutbound}
+		newOutboundGens := make(map[string]uint64)
 		newNodeCfgs := make(map[string]ProxyNodeConfig)
 		activeNodeIDs := make(map[string]bool)
 		reusedCount := 0
+		newlyBuiltKeys := make([]string, 0)
 
 		if env.ProxyFeatureEnabled {
 			for _, cfg := range env.ProxyNodes {
@@ -319,6 +380,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 				if prevCfg, ok := prevCfgs[cfg.ID]; ok && prevCfg == cfg {
 					if existingOb := prevOutbounds[obKey]; existingOb != nil {
 						newOutbounds[obKey] = existingOb
+						newOutboundGens[obKey] = prevGens[obKey]
 						newNodeCfgs[cfg.ID] = cfg
 						activeNodeIDs[cfg.ID] = true
 						reusedCount++
@@ -327,6 +389,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 				}
 				if ob := buildOutboundFromConfig(cfg); ob != nil {
 					newOutbounds[ob.ID()] = ob
+					newlyBuiltKeys = append(newlyBuiltKeys, ob.ID())
 					newNodeCfgs[cfg.ID] = cfg
 					activeNodeIDs[cfg.ID] = true
 				}
@@ -334,12 +397,17 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 		}
 
 		r.mu.Lock()
+		for _, obKey := range newlyBuiltKeys {
+			r.nextOutboundGen++
+			newOutboundGens[obKey] = r.nextOutboundGen
+		}
 		oldOutbounds := r.outbounds
 		r.rules = parsed
 		r.lanBypass = env.LanBypass
 		r.proxyFeatureEnabled = env.ProxyFeatureEnabled
 		r.proxyDns = append([]string(nil), env.ProxyDns...)
 		r.outbounds = newOutbounds
+		r.outboundGens = newOutboundGens
 		r.nodeConfigs = newNodeCfgs
 		r.mu.Unlock()
 		SetProbeURL(env.ProbeURL)
@@ -388,6 +456,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 	r.rules = parsed
 	r.proxyFeatureEnabled = false
 	r.outbounds = map[string]Outbound{OutboundIDDirect: defaultDirectOutbound}
+	r.outboundGens = make(map[string]uint64)
 	r.nodeConfigs = make(map[string]ProxyNodeConfig)
 	r.mu.Unlock()
 	for id, ob := range oldOutbounds {
@@ -507,6 +576,7 @@ func (r *Router) evalSlot(
 	proxyEnabled bool,
 	proxyDns []string,
 	outbounds map[string]Outbound,
+	outboundGens map[string]uint64,
 	directReason string,
 	proxyReason string,
 ) slotEval {
@@ -540,16 +610,17 @@ func (r *Router) evalSlot(
 				ok:     true,
 				physUp: true,
 				decision: RouteDecision{
-					Allow:      true,
-					Kind:       kind,
-					Handle:     phys.Handle,
-					PhysNet:    phys,
-					OutboundID: obID,
-					NodeID:     nodeID,
-					PathKey:    string(kind) + ":" + obID,
-					DnsMode:    DnsOverProxy,
-					DnsServer:  pickProxyDns(proxyDns, isV6),
-					Reason:     proxyReason,
+					Allow:       true,
+					Kind:        kind,
+					Handle:      phys.Handle,
+					PhysNet:     phys,
+					OutboundID:  obID,
+					OutboundGen: outboundGens[obID],
+					NodeID:      nodeID,
+					PathKey:     string(kind) + ":" + obID,
+					DnsMode:     DnsOverProxy,
+					DnsServer:   pickProxyDns(proxyDns, isV6),
+					Reason:      proxyReason,
 				},
 			}
 		}
@@ -585,6 +656,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 	proxyEnabled := r.proxyFeatureEnabled
 	proxyDns := r.proxyDns
 	outbounds := r.outbounds
+	outboundGens := r.outboundGens
 	r.mu.RUnlock()
 
 	if !found {
@@ -614,7 +686,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 		return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: "policy_block_all"}
 
 	case PolicyWifiOnly:
-		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, "wifi_only", "wifi_only_proxy")
+		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, "wifi_only", "wifi_only_proxy")
 		if w.ok {
 			r.recordUidExit(uid, w.decision.exitLabel())
 			return policy, w.decision
@@ -628,7 +700,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 		return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: reason}
 
 	case PolicyCellularOnly:
-		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, "cellular_only", "cellular_only_proxy")
+		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, "cellular_only", "cellular_only_proxy")
 		if c.ok {
 			r.recordUidExit(uid, c.decision.exitLabel())
 			return policy, c.decision
@@ -642,7 +714,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 		return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: reason}
 
 	case PolicyWifiFirst:
-		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, "wifi_first_primary", "wifi_first_proxy")
+		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, "wifi_first_primary", "wifi_first_proxy")
 		if w.ok {
 			r.recordUidExit(uid, w.decision.exitLabel())
 			return policy, w.decision
@@ -664,7 +736,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 			fbDirectReason = "wifi_first_proxy_fallback_cell"
 			fbProxyReason = "wifi_first_proxy_fallback_cell_proxy"
 		}
-		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, fbDirectReason, fbProxyReason)
+		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, fbDirectReason, fbProxyReason)
 		if c.ok {
 			r.recordUidExit(uid, c.decision.exitLabel())
 			return policy, c.decision
@@ -678,7 +750,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 		return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: "wifi_first_no_network"}
 
 	case PolicyCellularFirst:
-		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, "cell_first_primary", "cell_first_proxy")
+		c := r.evalSlot(KindCellular, ns.Cellular, rule.CellularOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, "cell_first_primary", "cell_first_proxy")
 		if c.ok {
 			r.recordUidExit(uid, c.decision.exitLabel())
 			return policy, c.decision
@@ -701,7 +773,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 			fbDirectReason = "cell_first_proxy_fallback_wifi"
 			fbProxyReason = "cell_first_proxy_fallback_wifi_proxy"
 		}
-		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, fbDirectReason, fbProxyReason)
+		w := r.evalSlot(KindWifi, ns.Wifi, rule.WifiOutbound, isV6, virtualDns, proxyEnabled, proxyDns, outbounds, outboundGens, fbDirectReason, fbProxyReason)
 		if w.ok {
 			r.recordUidExit(uid, w.decision.exitLabel())
 			return policy, w.decision

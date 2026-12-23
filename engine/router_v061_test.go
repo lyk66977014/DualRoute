@@ -62,9 +62,9 @@ func TestUpdatePoliciesReusesUnchangedOutbounds(t *testing.T) {
 	b1, _ := json.Marshal(env1)
 	r.UpdatePoliciesJSON(string(b1))
 
-	obA1 := r.OutboundFor("node:nodeA")
-	obB1 := r.OutboundFor("node:nodeB")
-	if obA1 == nil || obB1 == nil {
+	obA1, okA1 := r.OutboundFor("node:nodeA")
+	obB1, okB1 := r.OutboundFor("node:nodeB")
+	if !okA1 || !okB1 || obA1 == nil || obB1 == nil {
 		t.Fatalf("expected both outbounds built")
 	}
 
@@ -88,8 +88,11 @@ func TestUpdatePoliciesReusesUnchangedOutbounds(t *testing.T) {
 	b2, _ := json.Marshal(env2)
 	r.UpdatePoliciesJSON(string(b2))
 
-	obA2 := r.OutboundFor("node:nodeA")
-	obB2 := r.OutboundFor("node:nodeB")
+	obA2, okA2 := r.OutboundFor("node:nodeA")
+	obB2, okB2 := r.OutboundFor("node:nodeB")
+	if !okA2 || !okB2 {
+		t.Fatalf("expected both outbounds present after reload")
+	}
 	if obA2 != obA1 {
 		t.Fatalf("expected unchanged nodeA outbound instance to be reused")
 	}

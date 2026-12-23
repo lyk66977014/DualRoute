@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net"
+	"sync/atomic"
 	"testing"
 )
 
@@ -142,5 +145,196 @@ func TestP1_EmptyProxySlot_NeverSilentlyDowngradesToDirect(t *testing.T) {
 	_, d9 := r.DecideForFlow(10009, dst, 443, false)
 	if !d9.Allow || d9.Kind != KindCellular || d9.OutboundID != OutboundIDDirect {
 		t.Fatalf("explicit CELLULAR_ONLY DIRECT must work, got %+v", d9)
+	}
+}
+
+type spyDirectOutbound struct {
+	tcpDials atomic.Int32
+	udpDials atomic.Int32
+}
+
+func (s *spyDirectOutbound) ID() string        { return OutboundIDDirect }
+func (s *spyDirectOutbound) Protocol() string  { return "direct" }
+func (s *spyDirectOutbound) SupportsUDP() bool { return true }
+func (s *spyDirectOutbound) Probe(_ context.Context, _ PhysicalDialer) error {
+	return nil
+}
+func (s *spyDirectOutbound) Close() error { return nil }
+func (s *spyDirectOutbound) DialTCP(_ context.Context, _ PhysicalDialer, _ TargetAddr) (net.Conn, error) {
+	s.tcpDials.Add(1)
+	return nil, context.DeadlineExceeded
+}
+func (s *spyDirectOutbound) DialUDP(_ context.Context, _ PhysicalDialer, _ TargetAddr) (net.Conn, error) {
+	s.udpDials.Add(1)
+	return nil, context.DeadlineExceeded
+}
+
+type failPhysicalDialer struct {
+	dials atomic.Int32
+}
+
+func (f *failPhysicalDialer) NetKind() NetKind     { return KindWifi }
+func (f *failPhysicalDialer) NetHandle() uint64    { return 1001 }
+func (f *failPhysicalDialer) DnsServers() []string { return []string{"223.5.5.5"} }
+func (f *failPhysicalDialer) HasV4() bool          { return true }
+func (f *failPhysicalDialer) HasV6() bool          { return true }
+func (f *failPhysicalDialer) DialContext(_ context.Context, _, _ string) (net.Conn, error) {
+	f.dials.Add(1)
+	return nil, context.DeadlineExceeded
+}
+func (f *failPhysicalDialer) ListenPacket(_ context.Context, _ string) (net.PacketConn, error) {
+	f.dials.Add(1)
+	return nil, context.DeadlineExceeded
+}
+func (f *failPhysicalDialer) ResolveIP(_ context.Context, _ string, _ bool) ([]net.IP, error) {
+	f.dials.Add(1)
+	return nil, context.DeadlineExceeded
+}
+
+// P1 #2 acceptance: deterministic concurrency regression test where UpdatePoliciesJSON runs strictly
+// AFTER DecideForFlow and BEFORE outbound lookup across TCP, normal UDP, and UDP/53 proxy DNS.
+// Verifies BOTH proxy deletion ("proxy_outbound_missing") and proxy replacement ("proxy_outbound_replaced")
+// produce ZERO direct dials and log a diagnostic DENY event.
+func TestP1_HotReloadBetweenDecideAndOutboundLookup_NeverDialsDirect(t *testing.T) {
+	origDirect := defaultDirectOutbound
+	spy := &spyDirectOutbound{}
+	defaultDirectOutbound = spy
+	defer func() { defaultDirectOutbound = origDirect }()
+
+	cases := []struct {
+		name           string
+		reloadNodes    []ProxyNodeConfig
+		expectedReason string
+	}{
+		{
+			name:           "proxy_deleted_during_hot_reload",
+			reloadNodes:    nil,
+			expectedReason: "proxy_outbound_missing",
+		},
+		{
+			name: "proxy_replaced_during_hot_reload",
+			reloadNodes: []ProxyNodeConfig{
+				{ID: "p1", Name: "P1-new", Protocol: "socks5", Host: "127.0.0.1", Port: 29999, UdpEnabled: true},
+			},
+			expectedReason: "proxy_outbound_replaced",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify explicit OutboundFor semantics directly
+			rCheck := NewRouter()
+			if ob, ok := rCheck.OutboundFor(OutboundIDDirect); !ok || ob == nil {
+				t.Fatalf("explicit direct ID must resolve")
+			}
+			if ob, ok := rCheck.OutboundFor(""); ok || ob != nil {
+				t.Fatalf("empty ID must not resolve to direct")
+			}
+			if ob, ok := rCheck.OutboundFor("node:nonexistent"); ok || ob != nil {
+				t.Fatalf("missing proxy ID must not resolve to direct")
+			}
+
+			for _, flowKind := range []string{"TCP", "UDP", "PROXY_DNS"} {
+				t.Run(flowKind, func(t *testing.T) {
+					beforeTcp := spy.tcpDials.Load()
+					beforeUdp := spy.udpDials.Load()
+
+					r := NewRouter()
+					r.UpdateNetworks(dualReadyNetworks())
+					initialEnv := PoliciesEnvelope{
+						LanBypass:           true,
+						ProxyFeatureEnabled: true,
+						ProxyDns:            []string{"1.1.1.1"},
+						ProxyNodes: []ProxyNodeConfig{
+							{ID: "p1", Name: "P1", Protocol: "socks5", Host: "127.0.0.1", Port: 19999, UdpEnabled: true},
+						},
+						Rules: map[string]AppPolicyRule{
+							"10050": {
+								Policy:       PolicyWifiOnly,
+								WifiOutbound: OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"p1"}},
+							},
+						},
+					}
+					bInit, _ := json.Marshal(initialEnv)
+					r.UpdatePoliciesJSON(string(bInit))
+
+					phys := &failPhysicalDialer{}
+					decided := make(chan struct{})
+					reloaded := make(chan struct{})
+					done := make(chan struct{})
+
+					// Goroutine A: decide first, pause until concurrent reload finishes, then perform
+					// the exact TCP / UDP / UDP-53 Proxy DNS outbound lookup & dispatch.
+					go func() {
+						defer close(done)
+						var dstIP string
+						var dstPort int
+						var protoLabel string
+						switch flowKind {
+						case "TCP":
+							dstIP, dstPort, protoLabel = "93.184.216.34", 443, "TCP"
+						case "UDP":
+							dstIP, dstPort, protoLabel = "93.184.216.34", 443, "UDP"
+						case "PROXY_DNS":
+							dstIP, dstPort, protoLabel = "198.18.0.2", 53, "DNS"
+						}
+						policy, dec := r.DecideForFlow(10050, net.ParseIP(dstIP), dstPort, false)
+						if !dec.Allow || dec.OutboundID != "node:p1" || dec.OutboundGen == 0 {
+							t.Errorf("expected allowed proxy decision for %s, got %+v", flowKind, dec)
+							close(decided)
+							return
+						}
+						close(decided)
+						<-reloaded
+
+						targetAddr := net.JoinHostPort(dstIP, "443")
+						if flowKind == "PROXY_DNS" {
+							targetAddr = net.JoinHostPort(dec.DnsServer, "53")
+						}
+						ob, ok := r.ResolveFlowOutbound(protoLabel, 10050, policy, dec, targetAddr)
+						if ok && ob != nil {
+							switch flowKind {
+							case "TCP":
+								_, _ = ob.DialTCP(context.Background(), phys, TargetAddr{IP: net.ParseIP(dstIP), Port: 443})
+							case "UDP":
+								_, _ = ob.DialUDP(context.Background(), phys, TargetAddr{IP: net.ParseIP(dstIP), Port: 443})
+							case "PROXY_DNS":
+								_, _ = exchangeDnsOverProxyTCP(context.Background(), ob, phys, dec.DnsServer, []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+							}
+						}
+					}()
+
+					// Goroutine B: deterministic hot-reload strictly between DecideForFlow and outbound lookup.
+					<-decided
+					reloadEnv := initialEnv
+					reloadEnv.ProxyNodes = tc.reloadNodes
+					bReload, _ := json.Marshal(reloadEnv)
+					r.UpdatePoliciesJSON(string(bReload))
+					close(reloaded)
+					<-done
+
+					if spy.tcpDials.Load() != beforeTcp || spy.udpDials.Load() != beforeUdp || phys.dials.Load() != 0 {
+						t.Fatalf("%s leaked direct dial! tcp=%d->%d udp=%d->%d phys=%d",
+							flowKind, beforeTcp, spy.tcpDials.Load(), beforeUdp, spy.udpDials.Load(), phys.dials.Load())
+					}
+
+					var snap EngineStats
+					if err := json.Unmarshal([]byte(r.StatsJSON()), &snap); err != nil {
+						t.Fatalf("StatsJSON parse failed: %v", err)
+					}
+					foundDeny := false
+					for _, ev := range snap.RecentEvents {
+						if ev.Result == "DENY" && ev.Reason == tc.expectedReason {
+							foundDeny = true
+							break
+						}
+					}
+					if !foundDeny {
+						t.Fatalf("expected DENY event with reason=%s for %s, got events=%+v",
+							tc.expectedReason, flowKind, snap.RecentEvents)
+					}
+				})
+			}
+		})
 	}
 }

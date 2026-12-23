@@ -345,9 +345,18 @@ func (p pairCloser) Close() error {
 	return nil
 }
 
+func (ts *TunStack) resolveOutboundForFlow(
+	protoLabel string,
+	uid, policy int,
+	dec RouteDecision,
+	targetAddr string,
+) (Outbound, bool) {
+	return ts.router.ResolveFlowOutbound(protoLabel, uid, policy, dec, targetAddr)
+}
+
 func (ts *TunStack) handleTCP(
 	ctx context.Context,
-	client *gonet.TCPConn,
+	client net.Conn,
 	uid, policy int,
 	dec RouteDecision,
 	dstIP string,
@@ -374,14 +383,18 @@ func (ts *TunStack) handleTCP(
 		}
 	}
 
-	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
-	outbound := ts.router.OutboundFor(dec.OutboundID)
 	target := TargetAddr{
 		IP:   net.ParseIP(dialTargetIP),
 		Port: uint16(dstPort),
 		IsV6: targetIsV6,
 	}
 	targetAddr := target.AddrString()
+
+	outbound, ok := ts.resolveOutboundForFlow(protoLabel, uid, policy, dec, targetAddr)
+	if !ok {
+		return
+	}
+	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
 
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	t0 := time.Now()
@@ -447,7 +460,9 @@ func (ts *TunStack) handleTCP(
 				break
 			}
 		}
-		_ = client.CloseWrite()
+		if hc, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = hc.CloseWrite()
+		}
 	}()
 
 	wg.Wait()
@@ -455,7 +470,7 @@ func (ts *TunStack) handleTCP(
 
 func (ts *TunStack) handleUDP(
 	ctx context.Context,
-	client *gonet.UDPConn,
+	client net.Conn,
 	uid, policy int,
 	dec RouteDecision,
 	dstIP string,
@@ -467,17 +482,20 @@ func (ts *TunStack) handleUDP(
 	defer client.Close()
 
 	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
-	outbound := ts.router.OutboundFor(dec.OutboundID)
 
 	// DNS-over-Proxy: send UDP/53 queries over TCP/53 through the selected proxy outbound
 	// and clamp TTL <= 30s so fallback transitions never get stuck on stale cached IPs.
 	if dstPort == 53 && dec.DnsMode == DnsOverProxy && dec.DnsServer != "" {
+		dnsTarget := net.JoinHostPort(dec.DnsServer, "53")
+		outbound, ok := ts.resolveOutboundForFlow("DNS", uid, policy, dec, dnsTarget)
+		if !ok {
+			return
+		}
 		if dec.Kind == KindWifi {
 			ts.router.dnsWifiCount.Add(1)
 		} else if dec.Kind == KindCellular {
 			ts.router.dnsCellCount.Add(1)
 		}
-		dnsTarget := net.JoinHostPort(dec.DnsServer, "53")
 		bp := dnsBufPool.Get().(*[]byte)
 		buf := *bp
 		_ = client.SetReadDeadline(time.Now().Add(dnsTimeout))
@@ -513,6 +531,11 @@ func (ts *TunStack) handleUDP(
 	// 2) Recompute targetIsV6 from dec.DnsServer so IPv6 TUN DNS queries (fd6e:6d65:7267::2)
 	//    seamlessly forward to IPv4 DNS servers on IPv4-only roaming SIMs.
 	if dstPort == 53 && dec.DnsMode == DnsPhysicalDirect && dec.DnsServer != "" {
+		dnsTarget := net.JoinHostPort(dec.DnsServer, "53")
+		outbound, ok := ts.resolveOutboundForFlow("DNS", uid, policy, dec, dnsTarget)
+		if !ok {
+			return
+		}
 		if dec.Kind == KindWifi {
 			ts.router.dnsWifiCount.Add(1)
 		} else if dec.Kind == KindCellular {
@@ -591,6 +614,11 @@ func (ts *TunStack) handleUDP(
 		IsV6: targetIsV6,
 	}
 	targetAddr := target.AddrString()
+
+	outbound, ok := ts.resolveOutboundForFlow(protoLabel, uid, policy, dec, targetAddr)
+	if !ok {
+		return
+	}
 
 	if !outbound.SupportsUDP() {
 		ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "proxy_udp_unsupported_fail_closed")
