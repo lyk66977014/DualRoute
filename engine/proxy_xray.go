@@ -533,12 +533,14 @@ func buildXrayClientConfigJSON(cfg ProxyNodeConfig, ifaceToken string) ([]byte, 
 		if cfg.Hy2DownMbps > 0 {
 			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", cfg.Hy2DownMbps)
 		}
-		if ports := strings.TrimSpace(cfg.Hy2Ports); ports != "" {
-			quicParams["udpHop"] = map[string]any{
-				"ports":    ports,
-				"interval": "30",
-			}
-		}
+		// NOTE: Intentionally omit quicParams["udpHop"] on xray-core@v1.260327.0.
+		// Upstream transport/internet/hysteria/dialer.go:399 unconditionally calls
+		// `raw.Close()` when `internet.DialSystem(...)` returns `(nil, err)`, which
+		// causes an unrecoverable SIGSEGV/SIGABRT process crash whenever a background
+		// hop tick fires after a probe stream closes or during any network blip.
+		// Connecting directly to the node's primary cfg.Port keeps Hysteria2 QUIC +
+		// TLS + Salamander + Brutal fully functional without crashing the process.
+		_ = cfg.Hy2Ports
 		if len(quicParams) > 0 {
 			finalMask["quicParams"] = quicParams
 		}

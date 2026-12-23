@@ -287,3 +287,39 @@ func TestXrayShadowsocksEndToEndViaPhysicalDialer(t *testing.T) {
 		t.Fatalf("expected ErrUdpUnsupported when udpEnabled=false, got %v", err)
 	}
 }
+
+func TestXrayHysteria2OmitsCrashingUdpHop(t *testing.T) {
+	cfgBytes, err := buildXrayClientConfigJSON(ProxyNodeConfig{
+		ID:              "hy2-hop-guard",
+		Name:            "Hy2 Hop Guard",
+		Protocol:        "hysteria2",
+		Host:            "127.0.0.1",
+		Port:            8443,
+		Password:        "secret",
+		SNI:             "example.com",
+		Hy2Obfs:         "salamander",
+		Hy2ObfsPassword: "obfs",
+		Hy2Ports:        "20000-20050",
+		Hy2UpMbps:       50,
+		Hy2DownMbps:     200,
+		UdpEnabled:      true,
+	}, "dr:hy2:wifi:1")
+	if err != nil {
+		t.Fatalf("buildXrayClientConfigJSON failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(cfgBytes, &parsed); err != nil {
+		t.Fatalf("json unmarshal failed: %v", err)
+	}
+	outbounds := parsed["outbounds"].([]any)
+	ob := outbounds[0].(map[string]any)
+	stream := ob["streamSettings"].(map[string]any)
+	finalmask := stream["finalmask"].(map[string]any)
+	quicParams := finalmask["quicParams"].(map[string]any)
+	if _, exists := quicParams["udpHop"]; exists {
+		t.Fatalf("expected quicParams.udpHop to be omitted to avoid upstream xray-core dialer.go:399 nil-deref crash")
+	}
+	if quicParams["brutalUp"] != "50 mbps" || quicParams["brutalDown"] != "200 mbps" {
+		t.Fatalf("expected brutalUp/brutalDown preserved, got %#v", quicParams)
+	}
+}
