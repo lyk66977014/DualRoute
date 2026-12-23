@@ -35,6 +35,16 @@ func exchangeDnsOverProxyTCP(
 	}
 	defer conn.Close()
 
+	// If dctx was cancelled while DialTCP was racing to return a late connection,
+	// abort immediately before writing any DNS query bytes onto the socket.
+	if err := dctx.Err(); err != nil {
+		return nil, err
+	}
+	stopCancel := context.AfterFunc(dctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
 	if dl, ok := dctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}

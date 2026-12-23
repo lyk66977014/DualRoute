@@ -408,3 +408,274 @@ func TestP1_HandoverClosesOnlySupersededStackConnectionsAndUnblocksIdleRelays(t 
 		t.Fatalf("final stack idle relay goroutine remained blocked")
 	}
 }
+
+type trackingPipeConn struct {
+	net.Conn
+	closed atomic.Bool
+	writes atomic.Int64
+}
+
+func (c *trackingPipeConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+func (c *trackingPipeConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestP1_UidRuleGenCancelsInFlightDialsAndClosesLateReturns(t *testing.T) {
+	const (
+		targetUID    = 10050
+		unrelatedUID = 10099
+	)
+
+	makeEnv := func(targetPolicy int) string {
+		env := PoliciesEnvelope{
+			LanBypass:           false,
+			ProxyFeatureEnabled: false,
+			Rules: map[string]AppPolicyRule{
+				"10050": {
+					Policy:           targetPolicy,
+					WifiOutbound:     OutboundRef{Type: OutboundTypeDirect},
+					CellularOutbound: OutboundRef{Type: OutboundTypeDirect},
+				},
+				"10099": {
+					Policy:           PolicyWifiOnly,
+					WifiOutbound:     OutboundRef{Type: OutboundTypeDirect},
+					CellularOutbound: OutboundRef{Type: OutboundTypeDirect},
+				},
+			},
+		}
+		b, _ := json.Marshal(env)
+		return string(b)
+	}
+
+	flowTypes := []struct {
+		name  string
+		proto string
+		dstIP string
+		port  int
+	}{
+		{name: "TCP", proto: "TCP", dstIP: "1.1.1.1", port: 443},
+		{name: "UDP", proto: "UDP", dstIP: "1.1.1.1", port: 443},
+		{name: "DNS", proto: "DNS", dstIP: "198.18.0.2", port: 53},
+	}
+
+	// Timing 1: Old decision made (explicit DIRECT), then BLOCK_ALL applied BEFORE dial starts (same allowlist).
+	for _, ft := range flowTypes {
+		t.Run("BeforeDial_"+ft.name, func(t *testing.T) {
+			r := NewRouter()
+			r.UpdateNetworks(dualReadyNetworks())
+			r.UpdatePoliciesJSON(makeEnv(PolicyWifiOnly))
+
+			// Register an active connection + in-flight dial for unrelated UID 10099.
+			unrelPol, unrelDec := r.DecideForFlow(unrelatedUID, net.ParseIP("8.8.8.8"), 443, false)
+			uClient, uPeer := net.Pipe()
+			defer uPeer.Close()
+			unrelConn := &trackingPipeConn{Conn: uClient}
+			defer unrelConn.Close()
+			unrelConnID, tracked := r.TrackConnIfCurrent(1, unrelatedUID, unrelDec, unrelPol, "TCP", "8.8.8.8:443", unrelConn)
+			if !tracked {
+				t.Fatalf("expected unrelated UID connection to track")
+			}
+			defer r.UntrackConn(unrelConnID)
+			unrelDialCtx, unrelDialID, ok := r.BeginFlowDial(context.Background(), unrelatedUID, unrelPol, unrelDec, "TCP", "8.8.8.8:443")
+			if !ok {
+				t.Fatalf("expected unrelated UID dial to begin")
+			}
+			defer r.EndFlowDial(unrelDialID)
+
+			// Target UID gets explicit DIRECT decision BEFORE rule changes.
+			pol, dec := r.DecideForFlow(targetUID, net.ParseIP(ft.dstIP), ft.port, false)
+			if !dec.Allow || dec.OutboundID != OutboundIDDirect {
+				t.Fatalf("expected initial DIRECT allow for %s, got %+v", ft.name, dec)
+			}
+
+			// Apply BLOCK_ALL to targetUID (allowlist unchanged: both 10050 and 10099 remain in Rules).
+			r.UpdatePoliciesJSON(makeEnv(PolicyBlockAll))
+
+			// Old decision MUST NOT resolve outbound or begin a new dial (even for explicit DIRECT!).
+			targetAddr := net.JoinHostPort(ft.dstIP, "443")
+			if ft.port == 53 {
+				targetAddr = net.JoinHostPort(dec.DnsServer, "53")
+			}
+			if ob, ok := r.ResolveFlowOutbound(ft.proto, targetUID, pol, dec, targetAddr); ok || ob != nil {
+				t.Fatalf("%s: stale DIRECT decision resolved outbound after BLOCK_ALL!", ft.name)
+			}
+			if _, _, ok := r.BeginFlowDial(context.Background(), targetUID, pol, dec, ft.proto, targetAddr); ok {
+				t.Fatalf("%s: stale DIRECT decision was allowed to BeginFlowDial after BLOCK_ALL!", ft.name)
+			}
+
+			// Unrelated UID 10099 MUST remain completely unaffected!
+			if unrelConn.closed.Load() {
+				t.Fatalf("%s: unrelated UID active connection was unexpectedly closed", ft.name)
+			}
+			if unrelDialCtx.Err() != nil {
+				t.Fatalf("%s: unrelated UID in-flight dial was unexpectedly cancelled", ft.name)
+			}
+		})
+	}
+
+	// Timing 2: Dial already started, BLOCK_ALL applied BEFORE connection is registered;
+	// verify dial context is cancelled promptly AND a late-returning connection is closed without forwarding.
+	for _, ft := range flowTypes {
+		t.Run("InFlightDialAndLateReturn_"+ft.name, func(t *testing.T) {
+			r := NewRouter()
+			r.UpdateNetworks(dualReadyNetworks())
+			r.UpdatePoliciesJSON(makeEnv(PolicyWifiOnly))
+
+			// Unrelated UID active connection & in-flight dial.
+			unrelPol, unrelDec := r.DecideForFlow(unrelatedUID, net.ParseIP("8.8.8.8"), 443, false)
+			uClient, uPeer := net.Pipe()
+			defer uPeer.Close()
+			unrelConn := &trackingPipeConn{Conn: uClient}
+			defer unrelConn.Close()
+			unrelConnID, tracked := r.TrackConnIfCurrent(1, unrelatedUID, unrelDec, unrelPol, "TCP", "8.8.8.8:443", unrelConn)
+			if !tracked {
+				t.Fatalf("expected unrelated UID connection to track")
+			}
+			defer r.UntrackConn(unrelConnID)
+			unrelDialCtx, unrelDialID, ok := r.BeginFlowDial(context.Background(), unrelatedUID, unrelPol, unrelDec, "TCP", "8.8.8.8:443")
+			if !ok {
+				t.Fatalf("expected unrelated UID dial to begin")
+			}
+			defer r.EndFlowDial(unrelDialID)
+
+			pol, dec := r.DecideForFlow(targetUID, net.ParseIP(ft.dstIP), ft.port, false)
+			targetAddr := net.JoinHostPort(ft.dstIP, "443")
+			if ft.port == 53 {
+				targetAddr = net.JoinHostPort(dec.DnsServer, "53")
+			}
+			if ob, ok := r.ResolveFlowOutbound(ft.proto, targetUID, pol, dec, targetAddr); !ok || ob == nil {
+				t.Fatalf("%s: expected initial outbound resolve", ft.name)
+			}
+
+			dialStarted := make(chan struct{})
+			dialCtxCancelled := make(chan struct{})
+			flowDone := make(chan struct{})
+
+			rawLate, latePeer := net.Pipe()
+			defer latePeer.Close()
+			lateConn := &trackingPipeConn{Conn: rawLate}
+
+			go func() {
+				defer close(flowDone)
+				dialCtx, dialID, ok := r.BeginFlowDial(context.Background(), targetUID, pol, dec, ft.proto, targetAddr)
+				if !ok {
+					return
+				}
+				close(dialStarted)
+
+				// Controllable mock dialer: waits for cancellation when BLOCK_ALL lands,
+				// then simulates a late-returning socket that raced with cancel.
+				select {
+				case <-dialCtx.Done():
+					close(dialCtxCancelled)
+				case <-time.After(2 * time.Second):
+				}
+				r.EndFlowDial(dialID)
+
+				// Attempt to register the late-returning socket after dial returned.
+				connID, ok := r.TrackConnIfCurrent(1, targetUID, dec, pol, ft.proto, targetAddr, lateConn)
+				if ok {
+					defer r.UntrackConn(connID)
+					_, _ = lateConn.Write([]byte("MUST_NEVER_FORWARD"))
+				}
+			}()
+
+			<-dialStarted
+			// Apply BLOCK_ALL while dial is strictly in flight!
+			r.UpdatePoliciesJSON(makeEnv(PolicyBlockAll))
+
+			select {
+			case <-dialCtxCancelled:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("%s: in-flight dialCtx was NOT cancelled when BLOCK_ALL applied", ft.name)
+			}
+			<-flowDone
+
+			if !lateConn.closed.Load() {
+				t.Fatalf("%s: late-returning connection was NOT closed by TrackConnIfCurrent", ft.name)
+			}
+			if lateConn.writes.Load() != 0 {
+				t.Fatalf("%s: late-returning connection forwarded %d writes after BLOCK_ALL", ft.name, lateConn.writes.Load())
+			}
+			// Verify unrelated UID 10099 stayed completely undisturbed.
+			if unrelConn.closed.Load() {
+				t.Fatalf("%s: unrelated UID active connection was unexpectedly closed", ft.name)
+			}
+			if unrelDialCtx.Err() != nil {
+				t.Fatalf("%s: unrelated UID in-flight dial was unexpectedly cancelled", ft.name)
+			}
+		})
+	}
+
+	// Timing 2 (Proxy DNS over TCP): verify exchangeDnsOverProxyTCP closes a late-returning socket
+	// with zero bytes written when BLOCK_ALL cancels dialCtx during DialTCP.
+	t.Run("InFlightDialAndLateReturn_ProxyDNS", func(t *testing.T) {
+		r := NewRouter()
+		r.UpdateNetworks(dualReadyNetworks())
+		r.UpdatePoliciesJSON(makeEnv(PolicyWifiOnly))
+
+		pol, dec := r.DecideForFlow(targetUID, net.ParseIP("198.18.0.2"), 53, false)
+		dialStarted := make(chan struct{})
+		rawLate, latePeer := net.Pipe()
+		defer latePeer.Close()
+		lateConn := &trackingPipeConn{Conn: rawLate}
+
+		lateOutbound := &mockBlockingLateDialOutbound{
+			id:          "node:late-dns",
+			dialStarted: dialStarted,
+			lateConn:    lateConn,
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			dialCtx, dialID, ok := r.BeginFlowDial(context.Background(), targetUID, pol, dec, "DNS", "1.1.1.1:53")
+			if !ok {
+				done <- nil
+				return
+			}
+			_, err := exchangeDnsOverProxyTCP(dialCtx, lateOutbound, nil, "1.1.1.1", []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+			r.EndFlowDial(dialID)
+			done <- err
+		}()
+
+		<-dialStarted
+		r.UpdatePoliciesJSON(makeEnv(PolicyBlockAll))
+
+		err := <-done
+		if err == nil {
+			t.Fatalf("expected exchangeDnsOverProxyTCP to fail after BLOCK_ALL cancellation")
+		}
+		if !lateConn.closed.Load() {
+			t.Fatalf("late proxy DNS TCP socket was NOT closed")
+		}
+		if lateConn.writes.Load() != 0 {
+			t.Fatalf("late proxy DNS TCP socket received %d writes after BLOCK_ALL", lateConn.writes.Load())
+		}
+	})
+}
+
+type mockBlockingLateDialOutbound struct {
+	id          string
+	dialStarted chan struct{}
+	lateConn    net.Conn
+}
+
+func (m *mockBlockingLateDialOutbound) ID() string                              { return m.id }
+func (m *mockBlockingLateDialOutbound) Protocol() string                        { return "mock" }
+func (m *mockBlockingLateDialOutbound) SupportsUDP() bool                       { return false }
+func (m *mockBlockingLateDialOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
+func (m *mockBlockingLateDialOutbound) Close() error                            { return nil }
+func (m *mockBlockingLateDialOutbound) DialTCP(ctx context.Context, _ PhysicalDialer, _ TargetAddr) (net.Conn, error) {
+	close(m.dialStarted)
+	<-ctx.Done()
+	// Simulate a transport that raced with ctx cancellation and still returned an open socket.
+	return m.lateConn, nil
+}
+func (m *mockBlockingLateDialOutbound) DialUDP(_ context.Context, _ PhysicalDialer, _ TargetAddr) (net.Conn, error) {
+	return nil, ErrUdpUnsupported
+}

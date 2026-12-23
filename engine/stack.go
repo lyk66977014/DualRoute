@@ -426,12 +426,24 @@ func (ts *TunStack) handleTCP(
 	}
 	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
 
-	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	dialParent, dialTimeoutCancel := context.WithTimeout(ctx, dialTimeout)
+	dialCtx, dialID, dialOk := ts.router.BeginFlowDial(dialParent, uid, policy, dec, protoLabel, targetAddr)
+	if !dialOk {
+		dialTimeoutCancel()
+		return
+	}
 	t0 := time.Now()
 	upstream, err := outbound.DialTCP(dialCtx, phys, target)
 	rtt := time.Since(t0).Milliseconds()
-	cancel()
+	ts.router.EndFlowDial(dialID)
+	dialTimeoutCancel()
 	if err != nil {
+		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			ts.router.blockedFlows.Add(1)
+			ts.router.recordUidBlocked(uid)
+			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
+			return
+		}
 		if dec.NodeID != "" && isProxyTransportError(err) {
 			ts.router.health.ReportProxyFailure(dec.Kind, dec.NodeID, phys, outbound, err.Error(), ts.physProvider)
 		}
@@ -440,13 +452,16 @@ func (ts *TunStack) handleTCP(
 	}
 	defer upstream.Close()
 
+	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, pairCloser{client, upstream})
+	if !tracked {
+		return
+	}
+	defer ts.router.UntrackConn(connID)
+
 	if dec.NodeID != "" {
 		ts.router.health.ReportSuccess(dec.Kind, dec.NodeID, rtt)
 	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
-
-	connID := ts.router.TrackConnForStack(ts.stackID, uid, dec, policy, pairCloser{client, upstream})
-	defer ts.router.UntrackConn(connID)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -535,15 +550,33 @@ func (ts *TunStack) handleUDP(
 			return
 		}
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+		dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, "DNS", dnsTarget)
+		if !dialOk {
+			dnsBufPool.Put(bp)
+			return
+		}
 		t0 := time.Now()
-		resp, derr := exchangeDnsOverProxyTCP(ctx, outbound, phys, dec.DnsServer, buf[:n])
+		resp, derr := exchangeDnsOverProxyTCP(dialCtx, outbound, phys, dec.DnsServer, buf[:n])
+		ts.router.EndFlowDial(dialID)
 		dnsBufPool.Put(bp)
 		rtt := time.Since(t0).Milliseconds()
 		if derr != nil {
+			if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+				ts.router.blockedFlows.Add(1)
+				ts.router.recordUidBlocked(uid)
+				ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_cancelled_in_flight")
+				return
+			}
 			if dec.NodeID != "" && isProxyTransportError(derr) {
 				ts.router.health.ReportProxyFailure(dec.Kind, dec.NodeID, phys, outbound, derr.Error(), ts.physProvider)
 			}
 			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "ERR", derr.Error())
+			return
+		}
+		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			ts.router.blockedFlows.Add(1)
+			ts.router.recordUidBlocked(uid)
+			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_post_dial")
 			return
 		}
 		if dec.NodeID != "" {
@@ -581,6 +614,13 @@ func (ts *TunStack) handleUDP(
 		}
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
 
+		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			ts.router.blockedFlows.Add(1)
+			ts.router.recordUidBlocked(uid)
+			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale")
+			return
+		}
+
 		if qtype, ok := extractDnsFirstQType(buf[:n]); ok && shouldSuppressDirectDnsQType(dec.PhysNet, qtype) {
 			if emptyResp, ok := buildEmptyDnsNoError(buf[:n]); ok {
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(len(emptyResp)))
@@ -599,12 +639,29 @@ func (ts *TunStack) handleUDP(
 			IsV6: dnsIP.To4() == nil,
 		}
 		targetAddr := target.AddrString()
-		upstream, err := outbound.DialUDP(ctx, phys, target)
+		dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, "DNS", targetAddr)
+		if !dialOk {
+			return
+		}
+		upstream, err := outbound.DialUDP(dialCtx, phys, target)
+		ts.router.EndFlowDial(dialID)
 		if err != nil {
+			if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+				ts.router.blockedFlows.Add(1)
+				ts.router.recordUidBlocked(uid)
+				ts.router.RecordEvent("DNS", uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
+				return
+			}
 			ts.router.RecordEvent("DNS", uid, policy, targetAddr, "ERR", err.Error())
 			return
 		}
 		defer upstream.Close()
+
+		connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, "DNS", targetAddr, pairCloser{client, upstream})
+		if !tracked {
+			return
+		}
+		defer ts.router.UntrackConn(connID)
 
 		ts.router.RecordEvent("DNS", uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 		_ = upstream.SetDeadline(time.Now().Add(dnsTimeout))
@@ -613,6 +670,9 @@ func (ts *TunStack) handleUDP(
 		}
 		rn, rerr := upstream.Read(buf)
 		if rerr != nil || rn <= 0 {
+			return
+		}
+		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
 			return
 		}
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(rn))
@@ -655,10 +715,21 @@ func (ts *TunStack) handleUDP(
 		return
 	}
 
+	dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, protoLabel, targetAddr)
+	if !dialOk {
+		return
+	}
 	t0 := time.Now()
-	upstream, err := outbound.DialUDP(ctx, phys, target)
+	upstream, err := outbound.DialUDP(dialCtx, phys, target)
 	rtt := time.Since(t0).Milliseconds()
+	ts.router.EndFlowDial(dialID)
 	if err != nil {
+		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			ts.router.blockedFlows.Add(1)
+			ts.router.recordUidBlocked(uid)
+			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
+			return
+		}
 		if errors.Is(err, ErrUdpUnsupported) {
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "proxy_udp_unsupported_fail_closed")
 			return
@@ -671,13 +742,16 @@ func (ts *TunStack) handleUDP(
 	}
 	defer upstream.Close()
 
+	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, pairCloser{client, upstream})
+	if !tracked {
+		return
+	}
+	defer ts.router.UntrackConn(connID)
+
 	if dec.NodeID != "" {
 		ts.router.health.ReportSuccess(dec.Kind, dec.NodeID, rtt)
 	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
-
-	connID := ts.router.TrackConnForStack(ts.stackID, uid, dec, policy, pairCloser{client, upstream})
-	defer ts.router.UntrackConn(connID)
 
 	bufPool := &udpBufPool
 	if dstPort == 53 {
