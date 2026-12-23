@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_name">双网路由状态</string>
+    <string name="widget_description">展示 Wi-Fi / 漫游双出口 IP、流量统计与代理节点状态，支持一键启停与自定义显示行（亮屏低频刷新、熄屏零唤醒）。</string>
+</resources>

@@ -1,0 +1,131 @@
+//go:build android
+
+package main
+
+/*
+#include <stdint.h>
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"runtime/debug"
+	"sync"
+)
+
+func init() {
+	// Guard Android VpnService (especially HyperOS LMK) against Go heap spikes during heavy traffic or bulk probes.
+	debug.SetMemoryLimit(64 << 20)
+}
+
+var (
+	engineMu   sync.Mutex
+	globalRt   = NewRouter()
+	globalTun  *TunStack
+)
+
+//export goStartEngine
+func goStartEngine(tunFd C.int, mtu C.int) C.int {
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
+	if globalTun != nil {
+		globalTun.Stop()
+		globalTun = nil
+	}
+	ts, err := StartTunStack(globalRt, int(tunFd), int(mtu))
+	if err != nil {
+		logWarn("StartTunStack failed: " + err.Error())
+		return -1
+	}
+	globalTun = ts
+	return 0
+}
+
+//export goStopEngine
+func goStopEngine() {
+	engineMu.Lock()
+	ts := globalTun
+	globalTun = nil
+	engineMu.Unlock()
+
+	if ts != nil {
+		ts.Stop()
+	}
+}
+
+func parseDnsList(raw string) []string {
+	var out []string
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+//export goUpdateNetworks
+func goUpdateNetworks(
+	wifiHandle C.uint64_t, wifiV4 C.int, wifiV6 C.int, wifiDnsJson *C.char,
+	cellHandle C.uint64_t, cellV4 C.int, cellV6 C.int, cellDnsJson *C.char,
+	otherHandle C.uint64_t, otherV4 C.int, otherV6 C.int,
+) {
+	ns := NetworkState{
+		Wifi: PhysicalNet{
+			Handle: uint64(wifiHandle),
+			HasV4:  wifiV4 != 0,
+			HasV6:  wifiV6 != 0,
+			Dns:    parseDnsList(C.GoString(wifiDnsJson)),
+		},
+		Cellular: PhysicalNet{
+			Handle: uint64(cellHandle),
+			HasV4:  cellV4 != 0,
+			HasV6:  cellV6 != 0,
+			Dns:    parseDnsList(C.GoString(cellDnsJson)),
+		},
+		Other: PhysicalNet{
+			Handle: uint64(otherHandle),
+			HasV4:  otherV4 != 0,
+			HasV6:  otherV6 != 0,
+		},
+	}
+	globalRt.UpdateNetworks(ns)
+}
+
+//export goUpdatePolicies
+func goUpdatePolicies(policiesJson *C.char) {
+	globalRt.UpdatePoliciesJSON(C.GoString(policiesJson))
+}
+
+//export goResetConnectionsForNetwork
+func goResetConnectionsForNetwork(oldHandle C.uint64_t) {
+	globalRt.ResetByNetwork(uint64(oldHandle))
+}
+
+//export goResetConnectionsForUid
+func goResetConnectionsForUid(uid C.int) {
+	globalRt.ResetByUID(int(uid))
+}
+
+//export goResetFallbackForRecoveredKind
+func goResetFallbackForRecoveredKind(kind *C.char) {
+	globalRt.ResetFallbackForRecoveredKind(NetKind(C.GoString(kind)))
+}
+
+//export goProbeProxies
+func goProbeProxies() {
+	globalRt.ProbeAllConfiguredNodes(newAndroidPhysicalDialer)
+}
+
+//export goProbeProxyIds
+func goProbeProxyIds(idsJson *C.char) {
+	raw := C.GoString(idsJson)
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil || len(ids) == 0 {
+		return
+	}
+	globalRt.ProbeSelectedNodes(newAndroidPhysicalDialer, ids)
+}
+
+//export goGetStatsJson
+func goGetStatsJson() *C.char {
+	return C.CString(globalRt.StatsJSON())
+}
+
+func main() {}

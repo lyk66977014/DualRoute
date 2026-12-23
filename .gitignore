@@ -1,0 +1,26 @@
+# Gradle / Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local machine configuration & signing secrets
+local.properties
+*.jks
+*.keystore
+signing.properties
+
+# Prebuilt native binaries & release archives (reproducible via scripts/)
+app/src/main/jniLibs/**/*.so
+releases/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

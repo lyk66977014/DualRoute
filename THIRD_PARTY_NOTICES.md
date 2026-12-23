@@ -1,0 +1,18 @@
+# Third-Party Open-Source Notices
+
+DualRoute's own Android application and Go direct-routing engine are licensed under the **Apache License 2.0**.
+DualRoute incorporates zero GPL-3.0 source code. The following third-party libraries are used under their respective open-source licenses:
+
+| Component | Repository / Artifact | License | Scope & Isolation |
+| --- | --- | --- | --- |
+| **gVisor (netstack)** | `gvisor.dev/gvisor` | Apache-2.0 | User-space TCP/UDP/IP stack for local TUN packet handling (`engine/stack.go`) |
+| **XTLS / Xray-core** | `github.com/xtls/xray-core` (`v26.3.27`) | MPL-2.0 | Optional proxy protocol engine (`VLESS+REALITY`, `Hysteria2`, `Shadowsocks`, `Trojan`, `VMess`), strictly isolated behind Go build tag `-tags with_xray` (`engine/proxy_xray.go`); builds cleanly without Xray via `scripts/build-engine.ps1 -NoXray` |
+| **Google Tink** | `com.google.crypto.tink:tink-android` | Apache-2.0 | Local AEAD (`AES256-GCM`) encryption backed by Android Keystore (`ProxyNodeStore.kt`) |
+| **SnakeYAML** | `org.yaml:snakeyaml:2.2` | Apache-2.0 | Safe parsing (`SafeConstructor`) of Clash / Clash Meta (Mihomo) YAML subscriptions (`ProxyUriParser.kt`) |
+| **ZXing Android Embedded** | `com.journeyapps:zxing-android-embedded` | Apache-2.0 | Local camera QR code import for proxy share links |
+| **AndroidX / Jetpack Compose / Material 3 / DataStore** | `androidx.*` | Apache-2.0 | Native Android UI, preferences persistence, and lifecycle components |
+| **Kotlin & Kotlinx Coroutines** | `org.jetbrains.kotlin*`, `org.jetbrains.kotlinx*` | Apache-2.0 | Language runtime and structured concurrency |
+
+## MPL-2.0 Notice (XTLS / Xray-core)
+
+When built with `-tags with_xray` (default release build), `libdualroute.so` links against unmodified `github.com/xtls/xray-core` packages under the Mozilla Public License 2.0 (MPL-2.0). Full source code of DualRoute's adapter (`engine/proxy_xray.go`) and dependency pins (`engine/go.mod`, `engine/go.sum`) are published in this repository.
