@@ -1,5 +1,7 @@
 package com.dualroute.app.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -58,11 +60,12 @@ internal fun List<AppNetworkPolicy>.editorNetworks(): List<EditorNetwork> {
     }
 }
 
-internal fun EditorNetwork.heading(index: Int, ordered: Boolean) = when {
-    !ordered -> "$label 出站"
-    index == 0 -> "主网络 · $label"
-    else -> "备用网络 · $label"
-}
+internal val EditorNetwork.shortName: String
+    get() = if (this == EditorNetwork.WIFI) "Wi-Fi" else "移动数据"
+
+internal fun fallbackHint(minutes: Int, backup: String): String =
+    "代理持续不可用 $minutes 分钟后，尝试使用$backup。" +
+        if (backup == "移动数据") "可能产生漫游流量。" else ""
 
 private enum class RuleField { POLICY, WIFI, CELLULAR, FALLBACK }
 
@@ -81,6 +84,7 @@ internal fun RoutingPolicyPatch.hasUnavailableReference(knownRefs: Set<String>) 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RoutingRuleEditor(
+    probeMinutes: Int,
     title: String,
     subtitle: String,
     initial: RoutingPolicyPatch,
@@ -191,20 +195,27 @@ internal fun RoutingRuleEditor(
                 androidx.compose.runtime.key(network) {
                     val wifi = network == EditorNetwork.WIFI
                     val field = if (wifi) RuleField.WIFI else RuleField.CELLULAR
-                    val heading = network.heading(index, ordered)
-                    RuleSection(heading, full, includes(field), !saving, { enable(field, it) }) {
+                    val heading = "${network.label} 出站"
+                    RuleSection(heading, full, includes(field), !saving, { enable(field, it) },
+                        roleLabel = if (!ordered) null else if (index == 0) "优先" else "备用",
+                    ) {
                         RuleOutbound(heading, if (wifi) draft.wifiOutbound else draft.cellularOutbound, nodes, groups) {
                             draft = if (wifi) draft.copy(wifiOutbound = it) else draft.copy(cellularOutbound = it)
                         }
                     }
                 }
             }
-            if (showFallback) RuleSection("主网络代理故障时", full, editFallback, !saving, { enable(RuleField.FALLBACK, it) }) {
+            if (showFallback) RuleSection("主网络可用，但代理故障时", full, editFallback, !saving, { enable(RuleField.FALLBACK, it) }) {
+                val primary = if (ordered) networks.first().shortName else "主网络"
+                val backup = if (ordered) networks.last().shortName else "备用网络"
+                val waitHint = if (backup == "移动数据") "暂停联网，避免因代理故障消耗移动数据。"
+                    else "暂停联网，等待代理恢复，不因代理故障切换至$backup。"
                 Column(Modifier.selectableGroup()) {
-                    listOf(true to "切换至备用网络", false to "阻断联网").forEach { (value, label) ->
+                    listOf(true to "允许切换至$backup", false to "等待代理恢复").forEach { (value, label) ->
                         val selected = draft.fallbackOnProxyFailure == value
                         ListItem(
                             headlineContent = { Text(label) },
+                            supportingContent = { Text(if (value) fallbackHint(probeMinutes, backup) else waitHint) },
                             leadingContent = { RadioButton(selected, onClick = null) },
                             modifier = Modifier.selectable(selected, enabled = !saving, role = Role.RadioButton) {
                                 draft = draft.copy(fallbackOnProxyFailure = value)
@@ -212,7 +223,7 @@ internal fun RoutingRuleEditor(
                         )
                     }
                 }
-                Text("主网络在线且代理故障时，允许切换需先等待全局设定的时间。主网络断开时直接尝试备用网络。", style = MaterialTheme.typography.bodySmall)
+                Text("无论选择哪一项，${primary}本身不可用时，都会尝试使用$backup。", style = MaterialTheme.typography.bodySmall)
             }
             if (ordered && !showFallback && projected.all {
                     val primary = if (networks.first() == EditorNetwork.WIFI) it.wifiOutbound else it.cellularOutbound
@@ -263,14 +274,28 @@ private fun RuleSection(
     included: Boolean,
     enabled: Boolean,
     onToggle: (Boolean) -> Unit,
+    roleLabel: String? = null,
     content: @Composable () -> Unit,
 ) {
     HorizontalDivider()
+    val heading: @Composable () -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f, fill = false))
+            if (roleLabel != null) {
+                val colors = MaterialTheme.colorScheme
+                val first = roleLabel == "优先"
+                Text(roleLabel, style = MaterialTheme.typography.labelMedium,
+                    color = if (first) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    modifier = Modifier.background(if (first) colors.primaryContainer else colors.surfaceContainerHighest, CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 3.dp))
+            }
+        }
+    }
     if (full) {
-        Text(label, style = MaterialTheme.typography.titleSmall)
+        heading()
     } else {
         ListItem(
-            headlineContent = { Text(label) },
+            headlineContent = heading,
             leadingContent = { Checkbox(included, onCheckedChange = null) },
             modifier = Modifier.toggleable(included, enabled = enabled, role = Role.Checkbox, onValueChange = onToggle),
         )

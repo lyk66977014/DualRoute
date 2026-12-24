@@ -69,7 +69,7 @@ internal fun PolicyPills(policy: AppNetworkPolicy, summary: AppPolicySummary) {
 }
 
 @Composable
-private fun PolicyPill(category: AppCategory, label: String, backup: Boolean) {
+internal fun PolicyPill(category: AppCategory, label: String, backup: Boolean) {
     val colors = MaterialTheme.colorScheme
     val (bg, fg) = when {
         category == AppCategory.FIREWALL -> colors.errorContainer to colors.onErrorContainer
@@ -81,25 +81,29 @@ private fun PolicyPill(category: AppCategory, label: String, backup: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val icon = Modifier.size(14.dp)
-        if (category == AppCategory.DATA) {
-            Canvas(icon) {
-                val unit = size.width / 16f
-                repeat(4) { i ->
-                    val h = (4 + 3 * i) * unit
-                    drawRoundRect(fg, Offset((1 + i * 4) * unit, size.height - unit - h),
-                        Size(2.6f * unit, h), CornerRadius(unit))
-                }
-            }
-        } else {
-            val image = when (category) {
-                AppCategory.WIFI -> Icons.Rounded.Wifi
-                AppCategory.FIREWALL -> Icons.Rounded.Block
-                else -> Icons.Rounded.Language
-            }
-            Icon(image, null, icon, tint = fg)
-        }
+        NetworkGlyph(category, fg)
         Text(label, color = fg, style = MaterialTheme.typography.labelMedium,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+@Composable
+internal fun NetworkGlyph(category: AppCategory, fg: androidx.compose.ui.graphics.Color) {
+    val icon = Modifier.size(14.dp)
+    if (category == AppCategory.DATA) {
+        Canvas(icon) {
+            val unit = size.width / 16f
+            repeat(4) { i ->
+                val h = (4 + 3 * i) * unit
+                drawRoundRect(fg, Offset((1 + i * 4) * unit, size.height - unit - h),
+                    Size(2.6f * unit, h), CornerRadius(unit))
+            }
+        }
+    } else {
+        val image = when (category) {
+            AppCategory.WIFI -> Icons.Rounded.Wifi
+            AppCategory.FIREWALL -> Icons.Rounded.Block
+            else -> Icons.Rounded.Language
+        }
+        Icon(image, null, icon, tint = fg)
     }
 }

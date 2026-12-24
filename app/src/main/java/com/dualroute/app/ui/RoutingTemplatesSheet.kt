@@ -1,6 +1,8 @@
 package com.dualroute.app.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +44,7 @@ private data class TemplateDraft(val id: String?, val name: String, val rule: Ap
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RoutingTemplatesSheet(
+    probeMinutes: Int,
     templates: List<RoutingPolicyTemplate>,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig>,
@@ -82,6 +85,7 @@ internal fun RoutingTemplatesSheet(
     draft?.let { current ->
         key(current) {
             RoutingRuleEditor(
+                probeMinutes = probeMinutes,
                 title = if (current.id == null) "新建策略模板" else "编辑策略模板",
                 subtitle = "模板保留隐藏配置，套用时只更新当前策略适用的项目。",
                 initial = RoutingPolicyPatch.fromRule(current.rule),
@@ -128,13 +132,11 @@ internal fun RoutingTemplatesSheet(
             templates.forEach { template ->
                 val patch = template.applicationPatch()
                 val invalid = patch.hasUnavailableReference(names.keys)
-                val summary = summarizeAppPolicy(template.rule, true, names)
                 ListItem(
-                    headlineContent = { Text(template.name) },
+                    headlineContent = { TemplateTitle(template) },
                     supportingContent = {
                         Column {
-                            Text(if (summary.showNetworkRole) "主：${summary.primary}" else summary.primary)
-                            summary.backup?.let { Text("备：$it") }
+                            TemplateRoutes(template, names, probeMinutes)
                             if (invalid) Text("代理绑定不可用", color = MaterialTheme.colorScheme.error)
                         }
                     },
@@ -159,17 +161,9 @@ internal fun RoutingTemplatesSheet(
                 HorizontalDivider()
             }
             if (choosing && selected != null) {
-                Text(selected.name, style = MaterialTheme.typography.titleMedium)
-                Text(selected.rule.policy.labelZh)
+                TemplateTitle(selected)
+                TemplateRoutes(selected, names, probeMinutes, expanded = true)
                 val patch = selected.applicationPatch()
-                val networks = listOf(selected.rule.policy).editorNetworks()
-                networks.forEachIndexed { index, network ->
-                    val slot = if (network == EditorNetwork.WIFI) selected.rule.wifiOutbound else selected.rule.cellularOutbound
-                    Text("${network.heading(index, networks.size == 2)}：${templateOutboundLabel(slot, names)}")
-                }
-                patch.fallbackOnProxyFailure?.let {
-                    Text(if (it) "主网络代理故障时切换至备用网络" else "主网络代理故障时阻断联网")
-                }
                 if (patch.hasUnavailableReference(names.keys)) {
                     InvalidProxyBindingNote()
                 }
@@ -205,4 +199,46 @@ private fun templateOutboundLabel(outbound: OutboundRef, names: Map<String, Stri
     outbound.type == OutboundType.DIRECT -> "直连"
     outbound.nodeIds.isEmpty() -> "代理不可用"
     else -> outbound.nodeIds.joinToString(" → ") { names[it] ?: "代理不可用" }
+}
+
+@Composable
+private fun TemplateTitle(template: RoutingPolicyTemplate) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(template.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val policy = template.rule.policy
+        PolicyPill(policy.category(), policy.labelZh, false)
+    }
+}
+
+@Composable
+private fun TemplateRoutes(
+    template: RoutingPolicyTemplate,
+    names: Map<String, String>,
+    probeMinutes: Int,
+    expanded: Boolean = false,
+) {
+    val rule = template.rule
+    val networks = listOf(rule.policy).editorNetworks()
+    if (networks.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        networks.forEach { network ->
+            val wifi = network == EditorNetwork.WIFI
+            val slot = if (wifi) rule.wifiOutbound else rule.cellularOutbound
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NetworkGlyph(if (wifi) AppCategory.WIFI else AppCategory.DATA, MaterialTheme.colorScheme.primary)
+                Text(network.shortName, style = MaterialTheme.typography.bodyMedium)
+                Text(templateOutboundLabel(slot, names), Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                    color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        template.applicationPatch().fallbackOnProxyFailure?.let { allowed ->
+            val backup = networks.last().shortName
+            Text(if (allowed) "代理故障持续 $probeMinutes 分钟后，可切换至$backup" else "代理故障时等待恢复",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }

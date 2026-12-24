@@ -27,8 +27,8 @@ android {
         applicationId = "com.dualroute.app"
         minSdk = 33
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.8.5-beta"
+        versionCode = 14
+        versionName = "0.8.6-beta"
 
         val arm64Only = (project.findProperty("arm64Only") as? String)?.equals("true", ignoreCase = true) == true
         ndk {

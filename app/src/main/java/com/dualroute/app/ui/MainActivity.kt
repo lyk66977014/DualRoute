@@ -786,6 +786,7 @@ private fun DualRouteApp(
                     proxyNodes = proxyNodes,
                     proxyGroups = proxyGroups,
                     routingTemplates = settings.routingTemplates,
+                    probeMinutes = settings.probeMinutes,
                     onRefreshApps = {
                         scope.launch {
                             rawApps = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
@@ -1818,6 +1819,7 @@ private fun AppsScreen(
     proxyNodes: List<ProxyNodeConfig>,
     proxyGroups: List<ProxyGroupConfig>,
     routingTemplates: List<RoutingPolicyTemplate>,
+    probeMinutes: Int,
     onRefreshApps: () -> Unit,
     onSaveRule: suspend (String, AppRoutingRule) -> Unit,
     onApplyBatchPatch: suspend (Set<String>, RoutingPolicyPatch) -> Unit,
@@ -2011,6 +2013,7 @@ private fun AppsScreen(
 
     editingApp?.let { app ->
         RoutingRuleEditor(
+            probeMinutes = probeMinutes,
             title = app.label,
             subtitle = "${app.packageName} · UID ${app.uid}",
             initial = RoutingPolicyPatch.fromRule(app.rule),
@@ -2032,6 +2035,7 @@ private fun AppsScreen(
             apps.filter { it.packageName in targets }.map { it.rule }
         }
         RoutingRuleEditor(
+            probeMinutes = probeMinutes,
             title = "批量配置",
             subtitle = if (hidden > 0) "已选 ${targets.size} 个应用，其中 $hidden 个不在当前结果。"
             else "已选 ${targets.size} 个应用",
@@ -2053,6 +2057,7 @@ private fun AppsScreen(
     if (managingTemplates || templateSelection.isNotEmpty()) {
         val targets = templateSelection
         RoutingTemplatesSheet(
+            probeMinutes = probeMinutes,
             templates = routingTemplates,
             nodes = proxyNodes,
             groups = proxyGroups,

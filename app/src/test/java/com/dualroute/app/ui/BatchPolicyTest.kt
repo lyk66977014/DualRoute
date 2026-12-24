@@ -18,6 +18,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BatchPolicyTest {
+    @Test fun customProbeMinutesNeverTruncateOrStripInvalidInput() {
+        for (minutes in listOf(1, 3, 5, 10, 17, 1440)) {
+            assertEquals(minutes, parseProbeMinutes(minutes.toString()))
+        }
+        for (invalid in listOf("", "0", "-5", "1.5", "10分", "1441", "10000", "999999999999")) {
+            assertNull(parseProbeMinutes(invalid))
+        }
+    }
+
+    @Test fun fallbackDescriptionUsesConfiguredMinutesAndCorrectNetwork() {
+        for (minutes in listOf(3, 5, 10, 17)) {
+            for (backup in listOf("Wi-Fi", "移动数据", "备用网络")) {
+                val text = fallbackHint(minutes, backup)
+                assertTrue(text.contains(" $minutes 分钟"))
+                assertTrue(text.contains("尝试使用$backup"))
+                assertEquals(backup == "移动数据", text.contains("漫游流量"))
+            }
+        }
+    }
+
     private val proxy = OutboundRef(OutboundType.PROXY, listOf("node-1", "node-2", "group:fast"))
     private val rule = AppRoutingRule(
         policy = AppNetworkPolicy.CELLULAR_FIRST,
