@@ -142,7 +142,7 @@ internal fun AppPolicyFilters(
             } else {
                 Column(Modifier.fillMaxWidth()) {
                     countLabel(Modifier)
-                    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                         segmentControl(Modifier.horizontalScroll(rememberScrollState()).width(segmentWidth))
                     }
                 }

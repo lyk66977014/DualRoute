@@ -19,9 +19,9 @@ func init() {
 }
 
 var (
-	engineMu   sync.Mutex
-	globalRt   = NewRouter()
-	globalTun  *TunStack
+	engineMu  sync.Mutex
+	globalRt  = func() *Router { r := NewRouter(); r.recheckFactory = newAndroidPhysicalDialer; return r }()
+	globalTun *TunStack
 )
 
 //export goStartEngine
@@ -115,19 +115,12 @@ func goResetFallbackForRecoveredKind(kind *C.char) {
 	globalRt.ResetFallbackForRecoveredKind(NetKind(C.GoString(kind)))
 }
 
-//export goProbeProxies
-func goProbeProxies() {
-	globalRt.ProbeAllConfiguredNodes(newAndroidPhysicalDialer)
-}
-
-//export goProbeProxyIds
-func goProbeProxyIds(idsJson *C.char) {
-	raw := C.GoString(idsJson)
-	var ids []string
-	if err := json.Unmarshal([]byte(raw), &ids); err != nil || len(ids) == 0 {
-		return
+//export goProbeCatalog
+func goProbeCatalog(payload *C.char) {
+	var req catalogProbe
+	if json.Unmarshal([]byte(C.GoString(payload)), &req) == nil {
+		globalRt.probeCatalog(req, newAndroidPhysicalDialer)
 	}
-	globalRt.ProbeSelectedNodes(newAndroidPhysicalDialer, ids)
 }
 
 //export goGetStatsJson

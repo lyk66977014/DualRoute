@@ -43,7 +43,6 @@ private data class TemplateDraft(val id: String?, val name: String, val rule: Ap
 @Composable
 internal fun RoutingTemplatesSheet(
     templates: List<RoutingPolicyTemplate>,
-    proxyEnabled: Boolean,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig>,
     onDismiss: () -> Unit,
@@ -84,10 +83,9 @@ internal fun RoutingTemplatesSheet(
         key(current) {
             RoutingRuleEditor(
                 title = if (current.id == null) "新建策略模板" else "编辑策略模板",
-                subtitle = "模板保存完整策略。应用后，各应用保留自己的配置快照。",
+                subtitle = "模板保留隐藏配置，套用时只更新当前策略适用的项目。",
                 initial = RoutingPolicyPatch.fromRule(current.rule),
                 confirmLabel = "保存模板",
-                proxyEnabled = proxyEnabled,
                 nodes = nodes,
                 groups = groups,
                 initialName = current.name,
@@ -114,8 +112,8 @@ internal fun RoutingTemplatesSheet(
             Text(if (choosing) "应用模板" else "策略模板", style = MaterialTheme.typography.headlineSmall)
             if (choosing) {
                 Text(
-                    if (hiddenCount > 0) "已选 $selectionCount 个应用，其中 $hiddenCount 个不在当前结果。模板将完整覆盖选中的应用策略。"
-                    else "模板将完整覆盖 $selectionCount 个应用的策略。",
+                    if (hiddenCount > 0) "已选 $selectionCount 个应用，其中 $hiddenCount 个不在当前结果。隐藏项保留各应用原值。"
+                    else "将更新 $selectionCount 个应用的基础策略及下列设置，隐藏项保留各应用原值。",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             } else {
@@ -128,7 +126,7 @@ internal fun RoutingTemplatesSheet(
                 Text(if (choosing) "还没有模板。请先在应用页的「策略模板」中创建。" else "还没有保存的策略模板。")
             }
             templates.forEach { template ->
-                val patch = RoutingPolicyPatch.fromRule(template.rule)
+                val patch = template.applicationPatch()
                 val invalid = patch.hasUnavailableReference(names.keys)
                 val summary = summarizeAppPolicy(template.rule, true, names)
                 ListItem(
@@ -163,11 +161,18 @@ internal fun RoutingTemplatesSheet(
             if (choosing && selected != null) {
                 Text(selected.name, style = MaterialTheme.typography.titleMedium)
                 Text(selected.rule.policy.labelZh)
-                Text("Wi-Fi 出站：${templateOutboundLabel(selected.rule.wifiOutbound, names)}")
-                Text("数据出站：${templateOutboundLabel(selected.rule.cellularOutbound, names)}")
-                Text(if (selected.rule.fallbackOnProxyFailure) "代理故障允许跨网回退" else "代理故障时阻断")
-                val patch = RoutingPolicyPatch.fromRule(selected.rule)
-                if (patch.hasUnavailableReference(names.keys)) InvalidProxyBindingNote()
+                val patch = selected.applicationPatch()
+                val networks = listOf(selected.rule.policy).editorNetworks()
+                networks.forEachIndexed { index, network ->
+                    val slot = if (network == EditorNetwork.WIFI) selected.rule.wifiOutbound else selected.rule.cellularOutbound
+                    Text("${network.heading(index, networks.size == 2)}：${templateOutboundLabel(slot, names)}")
+                }
+                patch.fallbackOnProxyFailure?.let {
+                    Text(if (it) "主网络代理故障时切换至备用网络" else "主网络代理故障时阻断联网")
+                }
+                if (patch.hasUnavailableReference(names.keys)) {
+                    InvalidProxyBindingNote()
+                }
                 Button(
                     enabled = !saving,
                     onClick = { submit { onApply(patch) } },

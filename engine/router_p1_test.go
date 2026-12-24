@@ -29,6 +29,136 @@ func dualReadyNetworks() NetworkState {
 	}
 }
 
+func TestPreferredNetworkFailureAndProxyFailureUseDifferentFallbacks(t *testing.T) {
+	const uid = 10001
+	for _, tc := range []struct {
+		name              string
+		policy            int
+		preferred, backup NetKind
+	}{
+		{"wifi_only", PolicyWifiOnly, KindWifi, KindCellular},
+		{"cellular_only", PolicyCellularOnly, KindCellular, KindWifi},
+		{"wifi_first", PolicyWifiFirst, KindWifi, KindCellular},
+		{"cellular_first", PolicyCellularFirst, KindCellular, KindWifi},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter()
+			nets := dualReadyNetworks()
+			nets.Other = PhysicalNet{Handle: 3003, HasV4: true}
+			r.UpdateNetworks(nets)
+			blockProxyFallback := false
+			allowProxyFallback := true
+			ref := OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"a", "b"}}
+			direct := OutboundRef{Type: OutboundTypeDirect}
+			rule := AppPolicyRule{Policy: tc.policy, WifiOutbound: direct, CellularOutbound: direct}
+			setSlot := func(kind NetKind, value OutboundRef) {
+				if kind == KindWifi {
+					rule.WifiOutbound = value
+				} else {
+					rule.CellularOutbound = value
+				}
+			}
+			setSlot(tc.preferred, ref)
+			env := PoliciesEnvelope{
+				ProxyFeatureEnabled: true,
+				ProxyNodes: []ProxyNodeConfig{
+					{ID: "a", Protocol: "socks5", Host: "127.0.0.1", Port: 1080},
+					{ID: "b", Protocol: "socks5", Host: "127.0.0.1", Port: 1081},
+				},
+			}
+			apply := func() {
+				env.Rules = map[string]AppPolicyRule{"10001": rule}
+				raw, err := json.Marshal(env)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.UpdatePoliciesJSON(string(raw))
+			}
+			rule.FallbackOnProxyFailure = &allowProxyFallback
+			apply()
+			markDown := func(kind NetKind, id string) {
+				r.health.mu.Lock()
+				r.health.getOrCreateLocked(PathHealthKey{Kind: kind, NodeID: id}).state = HealthUnhealthy
+				r.health.mu.Unlock()
+			}
+			markDown(tc.preferred, "a")
+			_, selected := r.Decide(uid, false)
+			if !selected.Allow || selected.Kind != tc.preferred || selected.NodeID != "b" {
+				t.Fatalf("a healthy same-network candidate must win: %+v", selected)
+			}
+			markDown(tc.preferred, "b")
+			priority := tc.policy == PolicyWifiFirst || tc.policy == PolicyCellularFirst
+			_, selected = r.Decide(uid, false)
+			if selected.Allow != priority || (priority && selected.Kind != tc.backup) {
+				t.Fatalf("unexpected behavior with the preferred proxy down: %+v", selected)
+			}
+			rule.FallbackOnProxyFailure = &blockProxyFallback
+			apply()
+			if _, selected = r.Decide(uid, false); selected.Allow {
+				t.Fatalf("proxy failure with fallback disabled must block: %+v", selected)
+			}
+			if tc.preferred == KindWifi {
+				nets.Wifi = PhysicalNet{}
+			} else {
+				nets.Cellular = PhysicalNet{}
+			}
+			r.UpdateNetworks(nets)
+			_, selected = r.Decide(uid, false)
+			if selected.Allow != priority || (priority && selected.Kind != tc.backup) {
+				t.Fatalf("physical failure must follow the base policy: %+v", selected)
+			}
+			setSlot(tc.backup, ref)
+			apply()
+			markDown(tc.backup, "a")
+			markDown(tc.backup, "b")
+			if _, selected = r.Decide(uid, false); selected.Allow {
+				t.Fatalf("backup proxy failure must not escape through Other: %+v", selected)
+			}
+		})
+	}
+}
+
+func TestRecoveryResetRequiresSettingAndUsablePreferredEgress(t *testing.T) {
+	const uid = 10001
+	r := NewRouter()
+	r.UpdateNetworks(dualReadyNetworks())
+	apply := func(enabled bool) {
+		t.Helper()
+		raw, err := json.Marshal(PoliciesEnvelope{
+			ResetFallbackOnRecovery: &enabled,
+			ProxyFeatureEnabled:     true,
+			ProxyNodes:              []ProxyNodeConfig{{ID: "a", Protocol: "socks5", Host: "127.0.0.1", Port: 1080}},
+			Rules: map[string]AppPolicyRule{"10001": {
+				Policy: PolicyWifiFirst, WifiOutbound: OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"a"}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.UpdatePoliciesJSON(string(raw))
+	}
+	apply(false)
+	old := &mockCloser{}
+	r.TrackConn(uid, RouteDecision{Kind: KindCellular, RuleGen: r.uidRuleGens[uid]}, PolicyWifiFirst, old)
+	if r.ResetConnectionsForNodeRecovery(KindWifi, "a") != 0 ||
+		r.ResetFallbackForRecoveredKind(KindWifi) != 0 || old.closed {
+		t.Fatal("global setting must preserve fallback connections")
+	}
+	apply(true)
+	r.health.mu.Lock()
+	r.health.getOrCreateLocked(PathHealthKey{Kind: KindWifi, NodeID: "a"}).state = HealthUnhealthy
+	r.health.mu.Unlock()
+	if r.ResetFallbackForRecoveredKind(KindWifi) != 0 || old.closed {
+		t.Fatal("physical recovery must preserve fallback while its preferred proxy is unhealthy")
+	}
+	r.health.mu.Lock()
+	r.health.getOrCreateLocked(PathHealthKey{Kind: KindWifi, NodeID: "a"}).state = HealthHealthy
+	r.health.mu.Unlock()
+	if r.ResetConnectionsForNodeRecovery(KindWifi, "a") != 1 || !old.closed {
+		t.Fatal("a usable preferred proxy must trigger reset when enabled")
+	}
+}
+
 // P1 #1 acceptance: empty PROXY candidate list (last node deleted, empty subscription group, or
 // restored rule before nodes imported) must NEVER silently downgrade to DIRECT on the same NIC.
 func TestP1_EmptyProxySlot_NeverSilentlyDowngradesToDirect(t *testing.T) {
@@ -834,11 +964,11 @@ type mockImmediateDialOutbound struct {
 	conn net.Conn
 }
 
-func (m *mockImmediateDialOutbound) ID() string                                { return m.id }
-func (m *mockImmediateDialOutbound) Protocol() string                          { return "mock" }
-func (m *mockImmediateDialOutbound) SupportsUDP() bool                         { return false }
+func (m *mockImmediateDialOutbound) ID() string                                  { return m.id }
+func (m *mockImmediateDialOutbound) Protocol() string                            { return "mock" }
+func (m *mockImmediateDialOutbound) SupportsUDP() bool                           { return false }
 func (m *mockImmediateDialOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
-func (m *mockImmediateDialOutbound) Close() error                              { return nil }
+func (m *mockImmediateDialOutbound) Close() error                                { return nil }
 func (m *mockImmediateDialOutbound) DialTCP(context.Context, PhysicalDialer, TargetAddr) (net.Conn, error) {
 	return m.conn, nil
 }
@@ -898,11 +1028,11 @@ type recordingProxyOutbound struct {
 	proxyDials *[]dialLayerRecord
 }
 
-func (p *recordingProxyOutbound) ID() string                                { return p.id }
-func (p *recordingProxyOutbound) Protocol() string                          { return "mock-proxy" }
-func (p *recordingProxyOutbound) SupportsUDP() bool                         { return true }
+func (p *recordingProxyOutbound) ID() string                                  { return p.id }
+func (p *recordingProxyOutbound) Protocol() string                            { return "mock-proxy" }
+func (p *recordingProxyOutbound) SupportsUDP() bool                           { return true }
 func (p *recordingProxyOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
-func (p *recordingProxyOutbound) Close() error                              { return nil }
+func (p *recordingProxyOutbound) Close() error                                { return nil }
 func (p *recordingProxyOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, target TargetAddr) (net.Conn, error) {
 	p.mu.Lock()
 	*p.proxyDials = append(*p.proxyDials, dialLayerRecord{
@@ -921,11 +1051,11 @@ func (p *recordingProxyOutbound) DialUDP(ctx context.Context, phys PhysicalDiale
 }
 
 // Dual-network decision + dial-layer acceptance matrix:
-// - Simultaneously ready Cellular (2002) and Wi-Fi (1001)
-// - Same UID toggled back and forth between CELLULAR_FIRST and WIFI_FIRST (DIRECT / PROXY per NIC)
-// - Verifies exact NetHandle, NetKind, and OutboundID delivered to the dial layer
-// - Verifies authorized fallback when Cellular is not ready, bind-network failure isolation,
-//   and zero same-NIC silent direct downgrade when Wi-Fi proxy is unavailable.
+//   - Simultaneously ready Cellular (2002) and Wi-Fi (1001)
+//   - Same UID toggled back and forth between CELLULAR_FIRST and WIFI_FIRST (DIRECT / PROXY per NIC)
+//   - Verifies exact NetHandle, NetKind, and OutboundID delivered to the dial layer
+//   - Verifies authorized fallback when Cellular is not ready, bind-network failure isolation,
+//     and zero same-NIC silent direct downgrade when Wi-Fi proxy is unavailable.
 func TestP1_DualNetworkOutboundAndPhysicalDialerMatrix(t *testing.T) {
 	const testUID = 10080
 	const wifiHandle uint64 = 1001
@@ -1118,11 +1248,11 @@ type mockBlockingLateDialOutbound struct {
 	lateConn    net.Conn
 }
 
-func (m *mockBlockingLateDialOutbound) ID() string                              { return m.id }
-func (m *mockBlockingLateDialOutbound) Protocol() string                        { return "mock" }
-func (m *mockBlockingLateDialOutbound) SupportsUDP() bool                       { return false }
+func (m *mockBlockingLateDialOutbound) ID() string                                  { return m.id }
+func (m *mockBlockingLateDialOutbound) Protocol() string                            { return "mock" }
+func (m *mockBlockingLateDialOutbound) SupportsUDP() bool                           { return false }
 func (m *mockBlockingLateDialOutbound) Probe(context.Context, PhysicalDialer) error { return nil }
-func (m *mockBlockingLateDialOutbound) Close() error                            { return nil }
+func (m *mockBlockingLateDialOutbound) Close() error                                { return nil }
 func (m *mockBlockingLateDialOutbound) DialTCP(ctx context.Context, _ PhysicalDialer, _ TargetAddr) (net.Conn, error) {
 	close(m.dialStarted)
 	<-ctx.Done()

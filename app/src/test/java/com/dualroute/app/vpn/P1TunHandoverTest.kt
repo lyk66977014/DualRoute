@@ -12,6 +12,36 @@ class P1TunHandoverTest {
     }
 
     @Test
+    fun restartReusesOnlyInterface_andFailureKeepsItOpen() {
+        for (failure in listOf("none", "prepare", "start")) {
+            val fd = FakeTun("held")
+            val managed = setOf("pkg")
+            val events = mutableListOf<String>()
+            val result = TunHandoverCoordinator.execute(
+                requestedPackages = managed, existingTun = fd, existingManaged = managed,
+                attempts = listOf(true, false), reuseExisting = true,
+                establishAttempt = { error("must never establish") },
+                beforeNativeStart = {
+                    events += "stop"
+                    if (failure == "prepare") error("injected")
+                    events += "configure"
+                },
+                startNativeEngine = {
+                    assertTrue(it === fd)
+                    events += "start"
+                    if (failure == "start") -1 else 0
+                },
+                closeTun = { it.closed = true }
+            )
+            val state = TunHandoverCoordinator.applyOutcome(ActiveTunState(fd, managed), result)
+            assertTrue(state.tun === fd)
+            assertFalse(fd.closed)
+            assertEquals(failure != "none", state.inBlackhole)
+            assertEquals(if (failure == "prepare") listOf("stop") else listOf("stop", "configure", "start"), events)
+        }
+    }
+
+    @Test
     fun seamlessRebuild_establishesNewBeforeClosingOld_andReportsActualAddedSet() {
         val oldTun = FakeTun("old-tun")
         val newTun = FakeTun("new-tun")

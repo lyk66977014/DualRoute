@@ -8,7 +8,6 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.provider.Settings
 import android.telephony.SignalStrength
 import android.telephony.SubscriptionManager
@@ -189,7 +188,7 @@ class NetworkTracker(
     }
 
     private fun makeCallback(kind: String): ConnectivityManager.NetworkCallback {
-        val flag = if (kind == "WIFI" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val flag = if (kind == "WIFI") {
             ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO
         } else {
             0
@@ -252,11 +251,9 @@ class NetworkTracker(
         val hasV6 = hasGlobalIpv6(lp)
         val localV4 = extractLocalIpv4(lp)
         val localV6 = extractGlobalIpv6(lp)
-        val capsSignalDbm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            caps?.signalStrength?.takeIf {
-                it != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED && it in -140..-1
-            }
-        } else null
+        val capsSignalDbm = caps?.signalStrength?.takeIf {
+            it != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED && it in -140..-1
+        }
         val cellSig = if (kind == "CELLULAR") readDataSignalStrength() else (null to null)
         val signalDbm = if (kind == "CELLULAR") {
             capsSignalDbm ?: cellSig.first ?: synchronized(lock) { latestCellSignalDbm }
@@ -475,13 +472,9 @@ class NetworkTracker(
 
     private fun extractSignalTuple(ss: SignalStrength?): Pair<Int?, Int?> {
         if (ss == null) return null to null
-        val dbm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ss.cellSignalStrengths
-                .map { it.dbm }
-                .firstOrNull { it in -140..-1 }
-        } else {
-            null
-        }
+        val dbm = ss.cellSignalStrengths
+            .map { it.dbm }
+            .firstOrNull { it in -140..-1 }
         val level = ss.level.takeIf { it in 0..4 }
         return dbm to level
     }
@@ -496,43 +489,39 @@ class NetworkTracker(
             if (initDbm != null) latestCellSignalDbm = initDbm
             if (initLevel != null) latestCellSignalLevel = initLevel
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                val tm = dataTelephonyManager() ?: return
-                val cb = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
-                    override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
-                        val (dbm, level) = extractSignalTuple(signalStrength)
-                        var changed = false
-                        synchronized(lock) {
-                            if (dbm != latestCellSignalDbm || level != latestCellSignalLevel) {
-                                latestCellSignalDbm = dbm
-                                latestCellSignalLevel = level
-                                if (cellNet != null) {
-                                    cellInfo = cellInfo.copy(
-                                        signalDbm = dbm ?: cellInfo.signalDbm,
-                                        signalLevel = level ?: cellInfo.signalLevel,
-                                    )
-                                    changed = true
-                                }
+        runCatching {
+            val tm = dataTelephonyManager() ?: return
+            val cb = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+                override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+                    val (dbm, level) = extractSignalTuple(signalStrength)
+                    var changed = false
+                    synchronized(lock) {
+                        if (dbm != latestCellSignalDbm || level != latestCellSignalLevel) {
+                            latestCellSignalDbm = dbm
+                            latestCellSignalLevel = level
+                            if (cellNet != null) {
+                                cellInfo = cellInfo.copy(
+                                    signalDbm = dbm ?: cellInfo.signalDbm,
+                                    signalLevel = level ?: cellInfo.signalLevel,
+                                )
+                                changed = true
                             }
                         }
-                        if (changed) publishSnapshot()
                     }
+                    if (changed) publishSnapshot()
                 }
-                tm.registerTelephonyCallback(context.mainExecutor, cb)
-                telephonySignalTm = tm
-                telephonySignalCallback = cb
-            }.onFailure { Log.w(TAG, "registerCellularSignalListener failed: ${it.message}") }
-        }
+            }
+            tm.registerTelephonyCallback(context.mainExecutor, cb)
+            telephonySignalTm = tm
+            telephonySignalCallback = cb
+        }.onFailure { Log.w(TAG, "registerCellularSignalListener failed: ${it.message}") }
     }
 
     private fun unregisterCellularSignalListener() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                val cb = telephonySignalCallback as? TelephonyCallback
-                if (cb != null) {
-                    telephonySignalTm?.unregisterTelephonyCallback(cb)
-                }
+        runCatching {
+            val cb = telephonySignalCallback as? TelephonyCallback
+            if (cb != null) {
+                telephonySignalTm?.unregisterTelephonyCallback(cb)
             }
         }
         telephonySignalCallback = null
@@ -559,9 +548,7 @@ class NetworkTracker(
 
     @Suppress("DEPRECATION")
     private fun readWifiSsid(caps: NetworkCapabilities?): String {
-        val fromCaps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            (caps?.transportInfo as? WifiInfo)?.ssid
-        } else null
+        val fromCaps = (caps?.transportInfo as? WifiInfo)?.ssid
         val cleanedCaps = cleanSsid(fromCaps)
         if (cleanedCaps.isNotEmpty()) return cleanedCaps
         val wm = runCatching { context.applicationContext.getSystemService(WifiManager::class.java) }.getOrNull()
@@ -719,7 +706,7 @@ class NetworkTracker(
         if (lp == null) return ""
         val v4 = lp.linkAddresses.firstOrNull { it.address is Inet4Address }?.address?.hostAddress
         if (!v4.isNullOrBlank()) return v4
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && lp.nat64Prefix != null) {
+        if (lp.nat64Prefix != null) {
             return "464XLAT"
         }
         return ""
@@ -743,7 +730,7 @@ class NetworkTracker(
     private fun hasIpv4(lp: LinkProperties?): Boolean {
         if (lp == null) return false
         if (lp.linkAddresses.any { it.address is Inet4Address }) return true
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && lp.nat64Prefix != null
+        return lp.nat64Prefix != null
     }
 
     private fun hasGlobalIpv6(lp: LinkProperties?): Boolean {

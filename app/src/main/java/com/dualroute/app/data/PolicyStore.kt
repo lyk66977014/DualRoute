@@ -27,17 +27,20 @@ import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import com.dualroute.app.model.*
 
 private val Context.policyDataStore by preferencesDataStore(name = "dualroute_prefs")
 
 data class AppSettings(
+    val probeUrl: String = DEFAULT_URL_TEST_URL,
+    val probeMinutes: Int = 5,
     val rules: Map<String, AppRoutingRule> = emptyMap(),
     val resetFallbackOnRecovery: Boolean = true,
     val autoStartOnBoot: Boolean = false,
     val autoStartDelaySec: Int = PolicyStore.DEFAULT_AUTO_START_DELAY_SEC,
     val showSystemApps: Boolean = false,
     val lanBypassEnabled: Boolean = true,
-    val proxyFeatureEnabled: Boolean = false,
+    val legacyProxyPending: Boolean = false,
     val wifiDnsMode: WifiDnsMode = WifiDnsMode.ROUTER_AUTO,
     val wifiCustomDns: String = "",
     val cellularDnsMode: CellularDnsMode = CellularDnsMode.CARRIER_AUTO,
@@ -57,11 +60,19 @@ data class BackupRestoreSummary(
     val groups: List<ProxyGroupConfig>,
     val subscriptions: List<SubscriptionConfig>,
     val templateCount: Int = 0,
+    val unresolvedCount: Int = 0,
+    val nodeCount: Int = 0,
 )
 
-class PolicyStore(private val context: Context) {
+class PolicyStore internal constructor(
+    private val prefsStore: androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences>,
+) {
+    constructor(context: Context) : this(context.applicationContext.policyDataStore)
 
     private object Keys {
+        val TRANSACTION = stringPreferencesKey("catalog_transaction")
+        val PROBE_URL = stringPreferencesKey("probe_url")
+        val PROBE_MINUTES = intPreferencesKey("probe_minutes")
         val POLICIES_JSON = stringPreferencesKey("policies_json")
         val ROUTING_TEMPLATES_JSON = stringPreferencesKey("routing_templates_json")
         val RESET_FALLBACK_ON_RECOVERY = booleanPreferencesKey("reset_fallback_on_recovery")
@@ -78,16 +89,19 @@ class PolicyStore(private val context: Context) {
         val PROXY_CUSTOM_DNS = stringPreferencesKey("proxy_custom_dns")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.policyDataStore.data.map { prefs ->
+    val settingsFlow: Flow<AppSettings> = prefsStore.data.map { prefs ->
         val raw = prefs[Keys.POLICIES_JSON].orEmpty()
+        val rules = decodeRules(raw)
         AppSettings(
-            rules = decodeRules(raw),
+            probeUrl = prefs[Keys.PROBE_URL]?.takeIf(::validProbeUrl) ?: DEFAULT_URL_TEST_URL,
+            probeMinutes = prefs[Keys.PROBE_MINUTES]?.takeIf { it in 1..1440 } ?: 5,
+            rules = rules,
             resetFallbackOnRecovery = prefs[Keys.RESET_FALLBACK_ON_RECOVERY] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
             autoStartDelaySec = sanitizeAutoStartDelaySec(prefs[Keys.AUTO_START_DELAY_SEC] ?: DEFAULT_AUTO_START_DELAY_SEC),
             showSystemApps = prefs[Keys.SHOW_SYSTEM_APPS] ?: false,
             lanBypassEnabled = prefs[Keys.LAN_BYPASS_ENABLED] ?: true,
-            proxyFeatureEnabled = prefs[Keys.PROXY_FEATURE_ENABLED] ?: false,
+            legacyProxyPending = needsProxyMigration(prefs[Keys.PROXY_FEATURE_ENABLED], rules.values),
             wifiDnsMode = WifiDnsMode.fromKey(prefs[Keys.WIFI_DNS_MODE]),
             wifiCustomDns = prefs[Keys.WIFI_CUSTOM_DNS].orEmpty(),
             cellularDnsMode = CellularDnsMode.fromKey(prefs[Keys.CELLULAR_DNS_MODE]),
@@ -98,6 +112,14 @@ class PolicyStore(private val context: Context) {
         )
     }
 
+    suspend fun setProbeOptions(url: String, minutes: Int) {
+        require(validProbeUrl(url) && minutes in 1..1440)
+        prefsStore.edit {
+            it[Keys.PROBE_URL] = url
+            it[Keys.PROBE_MINUTES] = minutes
+        }
+    }
+
     suspend fun currentSettings(): AppSettings = settingsFlow.first()
 
     suspend fun setPolicy(packageName: String, policy: AppNetworkPolicy) =
@@ -106,12 +128,22 @@ class PolicyStore(private val context: Context) {
     suspend fun setPoliciesBatch(packageNames: Collection<String>, policy: AppNetworkPolicy) =
         applyRoutingPatch(packageNames, RoutingPolicyPatch(policy = policy))
 
-    suspend fun applyRoutingPatch(packageNames: Collection<String>, patch: RoutingPolicyPatch) {
+    suspend fun applyRoutingPatch(packageNames: Collection<String>, patch: RoutingPolicyPatch, peers: Map<String, List<String>> = emptyMap()) {
         if (packageNames.isEmpty() || patch.isEmpty) return
-        context.policyDataStore.edit { prefs ->
+        prefsStore.edit { prefs ->
             val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty()).toMutableMap()
-            for (pkg in packageNames) {
-                map[pkg] = patch.applyTo(map[pkg] ?: AppRoutingRule())
+            check(!needsProxyMigration(prefs[Keys.PROXY_FEATURE_ENABLED], map.values))
+            prefs[Keys.PROXY_FEATURE_ENABLED] = true
+            for (members in packageNames.map { peers[it] ?: listOf(it) }.distinct()) {
+                val current = members.mapNotNull(map::get)
+                val base = sharedRule(current)
+                val updated = patch.applyTo(base.rule)
+                for (pkg in members) {
+                    // Keep dormant fields for a policy-only pause.
+                    val previous = map[pkg] ?: base.rule
+                    map[pkg] = if (updated.policy == AppNetworkPolicy.SYSTEM_DEFAULT && patch.asCompleteRule() == null)
+                        patch.applyTo(previous) else updated
+                }
             }
             prefs[Keys.POLICIES_JSON] = encodeRules(map)
         }
@@ -123,7 +155,7 @@ class PolicyStore(private val context: Context) {
     suspend fun saveRoutingTemplate(id: String?, name: String, rule: AppRoutingRule) {
         val label = name.trim()
         require(label.length in 1..60) { "模板名称需为 1–60 个字符" }
-        context.policyDataStore.edit { prefs ->
+        prefsStore.edit { prefs ->
             val existing = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
             require(existing.none { it.id != id && it.name.equals(label, ignoreCase = true) }) { "已有同名模板" }
             val updated = if (id == null) {
@@ -137,31 +169,55 @@ class PolicyStore(private val context: Context) {
     }
 
     suspend fun deleteRoutingTemplate(id: String) {
-        context.policyDataStore.edit { prefs ->
+        prefsStore.edit { prefs ->
             val existing = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
             prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(existing.filterNot { it.id == id }).toString()
         }
     }
 
-    suspend fun removeNodeReferences(nodeId: String) {
-        context.policyDataStore.edit { prefs ->
-            val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty()).toMutableMap()
-            var changed = false
-            for ((pkg, rule) in map.entries.toList()) {
-                val newWifi = stripNode(rule.wifiOutbound, nodeId)
-                val newCell = stripNode(rule.cellularOutbound, nodeId)
-                if (newWifi != rule.wifiOutbound || newCell != rule.cellularOutbound) {
-                    map[pkg] = rule.copy(wifiOutbound = newWifi, cellularOutbound = newCell)
-                    changed = true
-                }
-            }
-            if (changed) {
-                prefs[Keys.POLICIES_JSON] = encodeRules(map)
-            }
+    // Commit references only after the encrypted group store has accepted the conversion.
+    suspend fun migrateCandidates(store: ProxyNodeStore): Boolean {
+        val before = currentSettings()
+        val rules = before.rules.values + before.routingTemplates.map { it.rule }
+        val sets = rules.flatMap { listOf(it.wifiOutbound, it.cellularOutbound) }
+            .filter { it.type == OutboundType.PROXY && it.nodeIds.size > 1 }
+            .map { it.nodeIds }.distinct()
+            .filter { ids -> ids.none { it.startsWith(PROXY_GROUP_REF_PREFIX) } }
+        if (sets.isEmpty()) return false
+        val refs = store.ensureCandidateGroups(sets)
+        prefsStore.edit { prefs ->
+            val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty())
+            val templates = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
+            prefs[Keys.POLICIES_JSON] = encodeRules(map.mapValues { it.value.migrateCandidates(refs) })
+            prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(templates.map {
+                it.copy(rule = it.rule.migrateCandidates(refs))
+            }).toString()
+        }
+        return true
+    }
+
+    internal suspend fun committedTransaction() = prefsStore.data.first()[Keys.TRANSACTION]
+
+    internal suspend fun commitRemoved(ids: Set<String>, transaction: String) {
+        prefsStore.edit { prefs ->
+            prefs[Keys.TRANSACTION] = transaction
+            if (ids.isEmpty()) return@edit
+            fun clean(ref: OutboundRef) = ref.copy(nodeIds = ref.nodeIds.filterNot(ids::contains))
+            fun cleanRule(rule: AppRoutingRule) = rule.copy(
+                wifiOutbound = clean(rule.wifiOutbound), cellularOutbound = clean(rule.cellularOutbound))
+            val rules = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty())
+            prefs[Keys.POLICIES_JSON] = encodeRules(rules.mapValues { cleanRule(it.value) })
+            val templates = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
+            prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(templates.map {
+                it.copy(rule = cleanRule(it.rule))
+            }).toString()
         }
     }
 
     companion object {
+        internal fun needsProxyMigration(previous: Boolean?, rules: Collection<AppRoutingRule>) =
+            previous != true && rules.any { it.wifiOutbound.type == OutboundType.PROXY || it.cellularOutbound.type == OutboundType.PROXY }
+
         const val DEFAULT_AUTO_START_DELAY_SEC = 20
         val AUTO_START_DELAY_OPTIONS_SEC = listOf(15, 20, 30)
 
@@ -270,72 +326,98 @@ class PolicyStore(private val context: Context) {
         Companion.stripNode(ref, nodeId)
 
     suspend fun setResetFallbackOnRecovery(enabled: Boolean) {
-        context.policyDataStore.edit { it[Keys.RESET_FALLBACK_ON_RECOVERY] = enabled }
+        prefsStore.edit { it[Keys.RESET_FALLBACK_ON_RECOVERY] = enabled }
     }
 
     suspend fun setAutoStartOnBoot(enabled: Boolean) {
-        context.policyDataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+        prefsStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
     }
 
     suspend fun setAutoStartDelaySec(delaySec: Int) {
-        context.policyDataStore.edit { it[Keys.AUTO_START_DELAY_SEC] = sanitizeAutoStartDelaySec(delaySec) }
+        prefsStore.edit { it[Keys.AUTO_START_DELAY_SEC] = sanitizeAutoStartDelaySec(delaySec) }
     }
 
     suspend fun setShowSystemApps(enabled: Boolean) {
-        context.policyDataStore.edit { it[Keys.SHOW_SYSTEM_APPS] = enabled }
+        prefsStore.edit { it[Keys.SHOW_SYSTEM_APPS] = enabled }
     }
 
     suspend fun setLanBypassEnabled(enabled: Boolean) {
-        context.policyDataStore.edit { it[Keys.LAN_BYPASS_ENABLED] = enabled }
+        prefsStore.edit { it[Keys.LAN_BYPASS_ENABLED] = enabled }
     }
 
-    suspend fun setProxyFeatureEnabled(enabled: Boolean) {
-        context.policyDataStore.edit { it[Keys.PROXY_FEATURE_ENABLED] = enabled }
+    // An older installation could intentionally ignore all bindings. Never activate them silently.
+    suspend fun resolveLegacyProxies(restore: Boolean) {
+        prefsStore.edit { prefs ->
+            val rules = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty())
+            if (!needsProxyMigration(prefs[Keys.PROXY_FEATURE_ENABLED], rules.values)) return@edit
+            if (!restore) {
+                val saved = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON]).toMutableList()
+                val names = saved.mapTo(hashSetOf()) { it.name.lowercase() }
+                val direct = rules.mapValues { (pkg, rule) ->
+                    if (rule.wifiOutbound.type != OutboundType.PROXY && rule.cellularOutbound.type != OutboundType.PROXY) rule
+                    else {
+                        val base = "旧配置 · ${pkg.takeLast(44)}"
+                        var label = base
+                        var suffix = 1
+                        while (!names.add(label.lowercase())) label = "$base (${suffix++})"
+                        saved += RoutingPolicyTemplate(UUID.randomUUID().toString(), label, rule)
+                        rule.copy(wifiOutbound = OutboundRef(), cellularOutbound = OutboundRef())
+                    }
+                }
+                prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(saved).toString()
+                prefs[Keys.POLICIES_JSON] = encodeRules(direct)
+            }
+            prefs[Keys.PROXY_FEATURE_ENABLED] = true
+        }
     }
 
     suspend fun setWifiDns(mode: WifiDnsMode, customRaw: String) {
-        context.policyDataStore.edit {
+        prefsStore.edit {
             it[Keys.WIFI_DNS_MODE] = mode.key
             it[Keys.WIFI_CUSTOM_DNS] = customRaw.trim()
         }
     }
 
     suspend fun setCellularDns(mode: CellularDnsMode, customRaw: String) {
-        context.policyDataStore.edit {
+        prefsStore.edit {
             it[Keys.CELLULAR_DNS_MODE] = mode.key
             it[Keys.CELLULAR_CUSTOM_DNS] = customRaw.trim()
         }
     }
 
     suspend fun setProxyDns(mode: ProxyDnsMode, customRaw: String) {
-        context.policyDataStore.edit {
+        prefsStore.edit {
             it[Keys.PROXY_DNS_MODE] = mode.key
             it[Keys.PROXY_CUSTOM_DNS] = customRaw.trim()
         }
     }
 
     suspend fun resetAllPolicies() {
-        context.policyDataStore.edit { it.remove(Keys.POLICIES_JSON) }
+        prefsStore.edit { it.remove(Keys.POLICIES_JSON) }
     }
 
     // Exports routing rules, DNS settings, proxy groups, and optionally subscriptions (NEVER exports raw proxy node passwords!).
     suspend fun exportBackupJson(
         groups: List<ProxyGroupConfig> = emptyList(),
         subscriptions: List<SubscriptionConfig> = emptyList(),
-        includeSubscriptions: Boolean = false,
+        portable: Boolean = false,
     ): String {
         val s = currentSettings()
         val root = JSONObject()
-        root.put("schemaVersion", 7)
+        root.put("schemaVersion", if (portable) 8 else 7)
+        root.put("showSystemApps", s.showSystemApps)
         root.put("resetFallbackOnRecovery", s.resetFallbackOnRecovery)
         root.put("autoStartOnBoot", s.autoStartOnBoot)
         root.put("autoStartDelaySec", s.autoStartDelaySec)
         root.put("lanBypassEnabled", s.lanBypassEnabled)
-        root.put("proxyFeatureEnabled", s.proxyFeatureEnabled)
+        root.put("proxyFeatureEnabled", !s.legacyProxyPending)
         root.put("wifiDnsMode", s.wifiDnsMode.key)
         root.put("wifiCustomDns", s.wifiCustomDns)
         root.put("cellularDnsMode", s.cellularDnsMode.key)
         root.put("cellularCustomDns", s.cellularCustomDns)
+        root.put("probeMinutes", s.probeMinutes)
+        // Custom URLs belong only in the encrypted file.
+        if (portable || URL_TEST_URL_PRESETS.any { it.second == s.probeUrl }) root.put("probeUrl", s.probeUrl)
         root.put("proxyDnsMode", s.proxyDnsMode.key)
         root.put("proxyCustomDns", s.proxyCustomDns)
         root.put("rules", JSONObject(encodeRules(s.rules)))
@@ -354,13 +436,13 @@ class PolicyStore(private val context: Context) {
                     .put("nodeIds", JSONArray(g.nodeIds))
                     .put("subscriptionIds", JSONArray(g.subscriptionIds))
                     .put("aliasRegex", g.aliasRegex)
-                    .put("urlTestUrl", g.urlTestUrl)
+                    .put("urlTestUrl", DEFAULT_URL_TEST_URL)
                     .put("toleranceMs", g.toleranceMs)
                     .put("intervalSec", g.intervalSec)
             )
         }
         root.put("proxyGroups", grpArr)
-        if (includeSubscriptions && subscriptions.isNotEmpty()) {
+        if (portable && subscriptions.isNotEmpty()) {
             val subArr = JSONArray()
             for (sub in subscriptions) {
                 subArr.put(
@@ -376,8 +458,14 @@ class PolicyStore(private val context: Context) {
         return root.toString(2)
     }
 
-    suspend fun importBackupJson(raw: String): Result<BackupRestoreSummary> = runCatching {
-        val root = JSONObject(raw.trim())
+    internal suspend fun applyBackup(root: JSONObject, transaction: String, portable: Boolean): BackupRestoreSummary {
+        validateBackup(root, portable)
+        val version = root.optInt("schemaVersion", 1)
+        require(if (portable) version == 8 else version in 1..7)
+        if (portable) {
+            require(root.getInt("probeMinutes") in 1..1440 && validProbeUrl(root.getString("probeUrl")))
+            require(root.has("routingTemplates") && root.has("rules"))
+        }
         val imported = when {
             root.has("rules") -> decodeRules(root.getJSONObject("rules").toString())
             root.has("policies") -> decodeRules(root.getJSONObject("policies").toString())
@@ -436,7 +524,10 @@ class PolicyStore(private val context: Context) {
                 )
             }
         }
-        context.policyDataStore.edit { prefs ->
+        if (importedTemplates != null) require(importedTemplates.size == root.getJSONArray("routingTemplates").length())
+        prefsStore.edit { prefs ->
+            prefs[Keys.TRANSACTION] = transaction
+            if (root.has("showSystemApps")) prefs[Keys.SHOW_SYSTEM_APPS] = root.getBoolean("showSystemApps")
             prefs[Keys.POLICIES_JSON] = encodeRules(imported)
             if (importedTemplates != null) {
                 prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(importedTemplates).toString()
@@ -455,9 +546,7 @@ class PolicyStore(private val context: Context) {
             if (root.has("lanBypassEnabled")) {
                 prefs[Keys.LAN_BYPASS_ENABLED] = root.optBoolean("lanBypassEnabled", true)
             }
-            if (root.has("proxyFeatureEnabled")) {
-                prefs[Keys.PROXY_FEATURE_ENABLED] = root.optBoolean("proxyFeatureEnabled", false)
-            }
+            prefs[Keys.PROXY_FEATURE_ENABLED] = root.optBoolean("proxyFeatureEnabled", false)
             if (root.has("wifiDnsMode")) {
                 prefs[Keys.WIFI_DNS_MODE] = WifiDnsMode.fromKey(root.optString("wifiDnsMode")).key
             }
@@ -470,6 +559,9 @@ class PolicyStore(private val context: Context) {
             if (root.has("cellularCustomDns")) {
                 prefs[Keys.CELLULAR_CUSTOM_DNS] = root.optString("cellularCustomDns").trim()
             }
+            root.optInt("probeMinutes", 0).takeIf { it in 1..1440 }?.let { prefs[Keys.PROBE_MINUTES] = it }
+            root.optString("probeUrl").takeIf { url -> (portable && validProbeUrl(url)) || URL_TEST_URL_PRESETS.any { it.second == url } }
+                ?.let { prefs[Keys.PROBE_URL] = it }
             if (root.has("proxyDnsMode")) {
                 prefs[Keys.PROXY_DNS_MODE] = ProxyDnsMode.fromKey(root.optString("proxyDnsMode")).key
             }
@@ -477,7 +569,7 @@ class PolicyStore(private val context: Context) {
                 prefs[Keys.PROXY_CUSTOM_DNS] = root.optString("proxyCustomDns").trim()
             }
         }
-        BackupRestoreSummary(
+        return BackupRestoreSummary(
             ruleCount = imported.size,
             groupCount = parsedGroups.size,
             subscriptionCount = parsedSubs.size,

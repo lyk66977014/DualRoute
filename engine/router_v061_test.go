@@ -22,11 +22,11 @@ type noopPhysDialer struct {
 	handle uint64
 }
 
-func (n *noopPhysDialer) NetKind() NetKind   { return n.kind }
-func (n *noopPhysDialer) NetHandle() uint64  { return n.handle }
+func (n *noopPhysDialer) NetKind() NetKind     { return n.kind }
+func (n *noopPhysDialer) NetHandle() uint64    { return n.handle }
 func (n *noopPhysDialer) DnsServers() []string { return []string{"1.1.1.1"} }
-func (n *noopPhysDialer) HasV4() bool        { return true }
-func (n *noopPhysDialer) HasV6() bool        { return false }
+func (n *noopPhysDialer) HasV4() bool          { return true }
+func (n *noopPhysDialer) HasV6() bool          { return false }
 func (n *noopPhysDialer) DialContext(_ context.Context, _, _ string) (net.Conn, error) {
 	return nil, net.ErrClosed
 }
@@ -103,6 +103,7 @@ func TestUpdatePoliciesReusesUnchangedOutbounds(t *testing.T) {
 
 func TestBackupNodeRecoveryDoesNotResetPrimaryConnections(t *testing.T) {
 	r := NewRouter()
+	r.UpdateNetworks(dualReadyNetworks())
 	env := PoliciesEnvelope{
 		ProxyFeatureEnabled: true,
 		ProxyNodes: []ProxyNodeConfig{
@@ -124,8 +125,8 @@ func TestBackupNodeRecoveryDoesNotResetPrimaryConnections(t *testing.T) {
 	cellFallbackConn := &stubCloser{}
 
 	r.TrackConn(10050, RouteDecision{Kind: KindWifi, NodeID: "primary", PathKey: "WIFI:node:primary"}, PolicyWifiFirst, primaryConn)
-	r.TrackConn(10050, RouteDecision{Kind: KindWifi, NodeID: "backup", PathKey: "WIFI:node:backup"}, PolicyWifiFirst, backupConn)
-	r.TrackConn(10050, RouteDecision{Kind: KindCellular, NodeID: "", PathKey: "CELLULAR:direct"}, PolicyWifiFirst, cellFallbackConn)
+	r.TrackConn(10050, RouteDecision{Kind: KindWifi, NodeID: "backup", PathKey: "WIFI:node:backup", RuleGen: r.uidRuleGens[10050]}, PolicyWifiFirst, backupConn)
+	r.TrackConn(10050, RouteDecision{Kind: KindCellular, NodeID: "", PathKey: "CELLULAR:direct", RuleGen: r.uidRuleGens[10050]}, PolicyWifiFirst, cellFallbackConn)
 
 	// 1. Backup recovers while Primary is healthy: Primary MUST stay alive, Cellular fallback SHOULD migrate!
 	closed := r.ResetConnectionsForNodeRecovery(KindWifi, "backup")
@@ -175,10 +176,13 @@ func TestProbeAllConfiguredNodesCoversUnboundWithoutRecoveryLoop(t *testing.T) {
 			},
 		},
 	}
+	env.ProbeEpoch = 1
+	catalog := env.ProxyNodes
+	env.ProxyNodes = catalog[:1]
 	raw, _ := json.Marshal(env)
 	r.UpdatePoliciesJSON(string(raw))
 
-	r.probeAllConfiguredNodesSync(func(k NetKind, pn PhysicalNet) PhysicalDialer {
+	r.probeCatalog(catalogProbe{Epoch: env.ProbeEpoch, Nodes: catalog}, func(k NetKind, pn PhysicalNet) PhysicalDialer {
 		return &noopPhysDialer{kind: k, handle: pn.Handle}
 	})
 

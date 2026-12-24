@@ -165,14 +165,11 @@ func (ts *TunStack) stopInternal(clearGlobalState bool) {
 	}
 	ts.cancel()
 	ts.cancel = nil
+	ts.router.CloseConnsForStack(ts.stackID)
 
 	if clearGlobalState {
 		ts.router.CloseAllConns()
 		ts.router.health.StopAll()
-	} else {
-		// Close all active/idle connections owned by this superseded TunStack so upstream
-		// sockets and blocked TCP/UDP relay goroutines exit cleanly without touching the new stack.
-		ts.router.CloseConnsForStack(ts.stackID)
 	}
 	if ts.ep != nil {
 		ts.ep.Close()
@@ -364,6 +361,16 @@ func (ts *TunStack) installForwarders(ctx context.Context) {
 	ts.stk.SetTransportProtocolHandler(udp.ProtocolNumber, uf.HandlePacket)
 }
 
+type watchedPair struct {
+	pairCloser
+	watch *flowWatch
+}
+
+func (p watchedPair) Close() error {
+	p.watch.close()
+	return p.pairCloser.Close()
+}
+
 type pairCloser struct {
 	a io.Closer
 	b io.Closer
@@ -427,40 +434,37 @@ func (ts *TunStack) handleTCP(
 	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
 
 	dialParent, dialTimeoutCancel := context.WithTimeout(ctx, dialTimeout)
-	dialCtx, dialID, dialOk := ts.router.BeginFlowDial(dialParent, uid, policy, dec, protoLabel, targetAddr)
+	dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, dialParent, uid, policy, dec, protoLabel, targetAddr)
 	if !dialOk {
 		dialTimeoutCancel()
 		return
 	}
-	t0 := time.Now()
+	watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
+	defer watch.close()
 	upstream, err := outbound.DialTCP(dialCtx, phys, target)
-	rtt := time.Since(t0).Milliseconds()
 	ts.router.EndFlowDial(dialID)
 	dialTimeoutCancel()
 	if err != nil {
-		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+		if !ts.router.decisionCurrent(uid, dec) {
 			ts.router.blockedFlows.Add(1)
 			ts.router.recordUidBlocked(uid)
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
 			return
 		}
 		if dec.NodeID != "" && isProxyTransportError(err) {
-			ts.router.health.ReportProxyFailure(dec.Kind, dec.NodeID, phys, outbound, err.Error(), ts.physProvider)
+			watch.fail("proxy_transport", false)
 		}
 		ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "ERR", err.Error())
 		return
 	}
 	defer upstream.Close()
 
-	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, pairCloser{client, upstream})
+	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, watchedPair{pairCloser{client, upstream}, watch})
 	if !tracked {
 		return
 	}
 	defer ts.router.UntrackConn(connID)
 
-	if dec.NodeID != "" {
-		ts.router.health.ReportSuccess(dec.Kind, dec.NodeID, rtt)
-	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 
 	var wg sync.WaitGroup
@@ -471,11 +475,25 @@ func (ts *TunStack) handleTCP(
 		bp := tcpBufPool.Get().(*[]byte)
 		defer tcpBufPool.Put(bp)
 		buf := *bp
+		firstWrite := true
 		for {
 			n, rerr := client.Read(buf)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				watch.close()
+			}
 			if n > 0 {
+				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				watch.sentBytes()
+				if firstWrite {
+					if !ts.router.decisionCurrent(uid, dec) {
+						return
+					}
+					firstWrite = false
+					watch.sentRequest(15 * time.Second)
+				}
 				if _, werr := upstream.Write(buf[:n]); werr != nil {
+					watch.transportError(werr, "upstream_write")
 					break
 				}
 			}
@@ -496,6 +514,13 @@ func (ts *TunStack) handleTCP(
 		for {
 			n, rerr := upstream.Read(buf)
 			if n > 0 {
+				watch.response()
+			}
+			if rerr != nil {
+				watch.transportError(rerr, "upstream_closed")
+			}
+			if n > 0 {
+				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break
@@ -549,42 +574,44 @@ func (ts *TunStack) handleUDP(
 			dnsBufPool.Put(bp)
 			return
 		}
+		dec.fallbackDemand.touch()
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
-		dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, "DNS", dnsTarget)
+		dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, ctx, uid, policy, dec, "DNS", dnsTarget)
 		if !dialOk {
 			dnsBufPool.Put(bp)
 			return
 		}
-		t0 := time.Now()
+		watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
+		defer watch.close()
 		resp, derr := exchangeDnsOverProxyTCPTracked(dialCtx, ts.router, ts.stackID, uid, policy, dec, outbound, phys, dec.DnsServer, buf[:n], nil)
 		ts.router.EndFlowDial(dialID)
 		dnsBufPool.Put(bp)
-		rtt := time.Since(t0).Milliseconds()
 		if derr != nil {
 			if errors.Is(derr, ErrDnsFlowStale) {
 				return
 			}
-			if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			if !ts.router.decisionCurrent(uid, dec) {
 				ts.router.blockedFlows.Add(1)
 				ts.router.recordUidBlocked(uid)
 				ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_cancelled_in_flight")
 				return
 			}
 			if dec.NodeID != "" && isProxyTransportError(derr) {
-				ts.router.health.ReportProxyFailure(dec.Kind, dec.NodeID, phys, outbound, derr.Error(), ts.physProvider)
+				watch.fail("dns_transport", false)
 			}
 			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "ERR", derr.Error())
 			return
 		}
-		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+		if !ts.router.decisionCurrent(uid, dec) {
 			ts.router.blockedFlows.Add(1)
 			ts.router.recordUidBlocked(uid)
 			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_post_dial")
 			return
 		}
 		if dec.NodeID != "" {
-			ts.router.health.ReportSuccess(dec.Kind, dec.NodeID, rtt)
+			watch.response()
 		}
+		dec.fallbackDemand.touch()
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(len(resp)))
 		ts.router.RecordEvent("DNS", uid, policy, dnsTarget, dec.exitLabel(), dec.Reason+"_dns_tcp")
 		_, _ = client.Write(resp)
@@ -615,9 +642,10 @@ func (ts *TunStack) handleUDP(
 		if rerr != nil || n < 12 {
 			return
 		}
+		dec.fallbackDemand.touch()
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
 
-		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+		if !ts.router.decisionCurrent(uid, dec) {
 			ts.router.blockedFlows.Add(1)
 			ts.router.recordUidBlocked(uid)
 			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale")
@@ -626,6 +654,7 @@ func (ts *TunStack) handleUDP(
 
 		if qtype, ok := extractDnsFirstQType(buf[:n]); ok && shouldSuppressDirectDnsQType(dec.PhysNet, qtype) {
 			if emptyResp, ok := buildEmptyDnsNoError(buf[:n]); ok {
+				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(len(emptyResp)))
 				_, _ = client.Write(emptyResp)
 				return
@@ -642,14 +671,14 @@ func (ts *TunStack) handleUDP(
 			IsV6: dnsIP.To4() == nil,
 		}
 		targetAddr := target.AddrString()
-		dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, "DNS", targetAddr)
+		dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, ctx, uid, policy, dec, "DNS", targetAddr)
 		if !dialOk {
 			return
 		}
 		upstream, err := outbound.DialUDP(dialCtx, phys, target)
 		ts.router.EndFlowDial(dialID)
 		if err != nil {
-			if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+			if !ts.router.decisionCurrent(uid, dec) {
 				ts.router.blockedFlows.Add(1)
 				ts.router.recordUidBlocked(uid)
 				ts.router.RecordEvent("DNS", uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
@@ -668,6 +697,9 @@ func (ts *TunStack) handleUDP(
 
 		ts.router.RecordEvent("DNS", uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 		_ = upstream.SetDeadline(time.Now().Add(dnsTimeout))
+		if !ts.router.decisionCurrent(uid, dec) {
+			return
+		}
 		if _, werr := upstream.Write(buf[:n]); werr != nil {
 			return
 		}
@@ -675,9 +707,10 @@ func (ts *TunStack) handleUDP(
 		if rerr != nil || rn <= 0 {
 			return
 		}
-		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+		if !ts.router.decisionCurrent(uid, dec) {
 			return
 		}
+		dec.fallbackDemand.touch()
 		ts.router.AddBytesForUID(uid, dec.Kind, int64(rn))
 		_, _ = client.Write(buf[:rn])
 		return
@@ -718,16 +751,16 @@ func (ts *TunStack) handleUDP(
 		return
 	}
 
-	dialCtx, dialID, dialOk := ts.router.BeginFlowDial(ctx, uid, policy, dec, protoLabel, targetAddr)
+	dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, ctx, uid, policy, dec, protoLabel, targetAddr)
 	if !dialOk {
 		return
 	}
-	t0 := time.Now()
+	watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
+	defer watch.close()
 	upstream, err := outbound.DialUDP(dialCtx, phys, target)
-	rtt := time.Since(t0).Milliseconds()
 	ts.router.EndFlowDial(dialID)
 	if err != nil {
-		if !ts.router.IsFlowCurrent(uid, dec.RuleGen) {
+		if !ts.router.decisionCurrent(uid, dec) {
 			ts.router.blockedFlows.Add(1)
 			ts.router.recordUidBlocked(uid)
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
@@ -738,22 +771,19 @@ func (ts *TunStack) handleUDP(
 			return
 		}
 		if dec.NodeID != "" && isProxyTransportError(err) {
-			ts.router.health.ReportProxyFailure(dec.Kind, dec.NodeID, phys, outbound, err.Error(), ts.physProvider)
+			watch.fail("proxy_transport", false)
 		}
 		ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "ERR", err.Error())
 		return
 	}
 	defer upstream.Close()
 
-	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, pairCloser{client, upstream})
+	connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, protoLabel, targetAddr, watchedPair{pairCloser{client, upstream}, watch})
 	if !tracked {
 		return
 	}
 	defer ts.router.UntrackConn(connID)
 
-	if dec.NodeID != "" {
-		ts.router.health.ReportSuccess(dec.Kind, dec.NodeID, rtt)
-	}
 	ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
 
 	bufPool := &udpBufPool
@@ -769,12 +799,26 @@ func (ts *TunStack) handleUDP(
 		bp := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bp)
 		buf := *bp
+		firstWrite := true
 		for {
 			_ = client.SetReadDeadline(time.Now().Add(timeout))
 			n, rerr := client.Read(buf)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				watch.close()
+			}
 			if n > 0 {
+				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				watch.sentBytes()
+				if firstWrite {
+					if !ts.router.decisionCurrent(uid, dec) {
+						return
+					}
+					firstWrite = false
+					watch.sentRequest(0)
+				}
 				if _, werr := upstream.Write(buf[:n]); werr != nil {
+					watch.transportError(werr, "upstream_write")
 					break
 				}
 			}
@@ -782,6 +826,7 @@ func (ts *TunStack) handleUDP(
 				break
 			}
 		}
+		watch.close()
 		_ = upstream.Close()
 	}()
 
@@ -794,6 +839,13 @@ func (ts *TunStack) handleUDP(
 			_ = upstream.SetReadDeadline(time.Now().Add(timeout))
 			n, rerr := upstream.Read(buf)
 			if n > 0 {
+				watch.response()
+			}
+			if rerr != nil {
+				watch.transportError(rerr, "upstream_closed")
+			}
+			if n > 0 {
+				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break

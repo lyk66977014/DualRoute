@@ -8,6 +8,8 @@ import com.dualroute.app.model.OutboundRef
 import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.RoutingPolicyPatch
 import com.dualroute.app.model.RoutingPolicyTemplate
+import com.dualroute.app.model.usesCellularOutbound
+import com.dualroute.app.model.usesWifiOutbound
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +24,30 @@ class BatchPolicyTest {
         wifiOutbound = proxy,
         fallbackOnProxyFailure = false,
     )
+
+    @Test
+    fun templateOnlyTransfersApplicableFields() {
+        val target = AppRoutingRule(cellularOutbound = proxy, fallbackOnProxyFailure = true)
+        fun applied(policy: AppNetworkPolicy) = RoutingPolicyTemplate("t", "test", rule.copy(policy = policy))
+            .applicationPatch().applyTo(target)
+        for (policy in listOf(AppNetworkPolicy.SYSTEM_DEFAULT, AppNetworkPolicy.BLOCK_ALL)) {
+            assertEquals(target.copy(policy = policy), applied(policy))
+        }
+        assertEquals(target.copy(policy = AppNetworkPolicy.CELLULAR_ONLY, cellularOutbound = OutboundRef()), applied(AppNetworkPolicy.CELLULAR_ONLY))
+        assertEquals(target.copy(policy = AppNetworkPolicy.WIFI_ONLY, wifiOutbound = proxy), applied(AppNetworkPolicy.WIFI_ONLY))
+        assertEquals(rule.copy(fallbackOnProxyFailure = true), applied(AppNetworkPolicy.CELLULAR_FIRST))
+        assertEquals(rule.copy(policy = AppNetworkPolicy.WIFI_FIRST), applied(AppNetworkPolicy.WIFI_FIRST))
+    }
+
+    @Test
+    fun editorOrdersOnlyCommonNetworks() {
+        val cell = AppNetworkPolicy.CELLULAR_FIRST
+        val wifi = AppNetworkPolicy.WIFI_FIRST
+        assertEquals(listOf(EditorNetwork.CELLULAR, EditorNetwork.WIFI), listOf(cell, cell).editorNetworks())
+        assertEquals(listOf(EditorNetwork.WIFI, EditorNetwork.CELLULAR), listOf(wifi).editorNetworks())
+        assertEquals(listOf(EditorNetwork.WIFI), listOf(cell, AppNetworkPolicy.WIFI_ONLY).editorNetworks())
+        assertTrue(listOf(wifi, AppNetworkPolicy.BLOCK_ALL).editorNetworks().isEmpty())
+    }
 
     @Test
     fun partialOverlayChangesOnlySpecifiedFields() {
@@ -80,6 +106,41 @@ class BatchPolicyTest {
         assertEquals(templates, PolicyStore.decodeTemplates(JSONArray(json)))
         assertFalse(json.contains("password"))
         assertFalse(json.contains("url"))
+    }
+
+    @Test
+    fun changingPolicyHidesButDoesNotDiscardTemplateBindings() {
+        val original = rule.copy(policy = AppNetworkPolicy.WIFI_FIRST, fallbackOnProxyFailure = true)
+        val strict = RoutingPolicyPatch(policy = AppNetworkPolicy.CELLULAR_ONLY).applyTo(original)
+        assertEquals(proxy, strict.wifiOutbound)
+        assertTrue(strict.fallbackOnProxyFailure)
+        assertEquals(OutboundRef(), strict.effectiveOutboundConfig().wifiOutbound)
+        assertFalse(strict.effectiveOutboundConfig().fallbackOnProxyFailure)
+        val persisted = PolicyStore.decodeTemplates(PolicyStore.encodeTemplates(
+            listOf(RoutingPolicyTemplate("strict", "保留配置", strict)),
+        )).single().rule
+        assertEquals(original, RoutingPolicyPatch(policy = AppNetworkPolicy.WIFI_FIRST).applyTo(persisted))
+    }
+
+    @Test
+    fun onlyPreferredConfiguredProxyMakesFallbackApplicable() {
+        val expectedSlots = mapOf(
+            AppNetworkPolicy.SYSTEM_DEFAULT to (false to false),
+            AppNetworkPolicy.WIFI_ONLY to (true to false),
+            AppNetworkPolicy.CELLULAR_ONLY to (false to true),
+            AppNetworkPolicy.WIFI_FIRST to (true to true),
+            AppNetworkPolicy.CELLULAR_FIRST to (true to true),
+            AppNetworkPolicy.BLOCK_ALL to (false to false),
+        )
+        for ((policy, slots) in expectedSlots) {
+            assertEquals(slots, policy.usesWifiOutbound to policy.usesCellularOutbound)
+            val current = rule.copy(policy = policy, fallbackOnProxyFailure = true)
+            assertEquals(policy == AppNetworkPolicy.WIFI_FIRST, current.hasPreferredProxyBinding)
+            assertEquals(policy == AppNetworkPolicy.WIFI_FIRST, current.effectiveOutboundConfig().fallbackOnProxyFailure)
+        }
+        val noCandidates = rule.copy(policy = AppNetworkPolicy.WIFI_FIRST, wifiOutbound = OutboundRef(OutboundType.PROXY))
+        assertFalse(noCandidates.hasPreferredProxyBinding)
+        assertEquals(OutboundType.PROXY, noCandidates.effectiveOutboundConfig().wifiOutbound.type)
     }
 
     @Test

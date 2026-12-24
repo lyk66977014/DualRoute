@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman"
@@ -56,8 +57,9 @@ type xrayPhysicalSystemDialer struct {
 }
 
 var (
-	xrayDialerOnce sync.Once
-	xrayDialerInst = &xrayPhysicalSystemDialer{
+	xraySlotSequence atomic.Uint64
+	xrayDialerOnce   sync.Once
+	xrayDialerInst   = &xrayPhysicalSystemDialer{
 		dialers: make(map[string]PhysicalDialer),
 	}
 )
@@ -169,10 +171,12 @@ type xraySlotInstance struct {
 // XrayOutbound runs a lightweight inbound-free Xray-core instance per bound physical network handle,
 // guaranteeing strict physical-NIC isolation for VLESS+REALITY, Hysteria2, Shadowsocks, Trojan, and VMess.
 type XrayOutbound struct {
-	cfg    ProxyNodeConfig
-	mu     sync.Mutex
-	slots  map[NetKind]*xraySlotInstance
-	closed bool
+	cfg      ProxyNodeConfig
+	mu       sync.Mutex
+	slots    map[NetKind]*xraySlotInstance
+	closed   bool
+	previous NetworkState
+	handles  *[2]uint64
 }
 
 func buildXrayOutbound(cfg ProxyNodeConfig) Outbound {
@@ -201,6 +205,9 @@ func (x *XrayOutbound) getOrStartInstance(phys PhysicalDialer) (*xcore.Instance,
 		return nil, wrapProxyTransportError(fmt.Errorf("xray outbound closed"))
 	}
 
+	if x.handles != nil && ((kind == KindWifi && x.handles[0] != handle) || (kind == KindCellular && x.handles[1] != handle)) {
+		return nil, wrapProxyTransportError(fmt.Errorf("physical network changed"))
+	}
 	if existing, ok := x.slots[kind]; ok {
 		if existing.handle == handle && existing.inst != nil {
 			// Refresh dialer reference in case DNS/V4/V6 flags updated on same handle.
@@ -215,7 +222,9 @@ func (x *XrayOutbound) getOrStartInstance(phys PhysicalDialer) (*xcore.Instance,
 		delete(x.slots, kind)
 	}
 
-	token := fmt.Sprintf("dr:%s:%s:%d", x.cfg.ID, kind, handle)
+	// A short-lived test and a newly applied binding can overlap during a reload.
+	// Their teardown must never unregister each other's physical dialer.
+	token := fmt.Sprintf("dr:%s:%d:%d", kind, handle, xraySlotSequence.Add(1))
 	xrayDialerInst.register(token, phys)
 
 	cfgBytes, err := buildXrayClientConfigJSON(x.cfg, token)
@@ -288,8 +297,19 @@ func (x *XrayOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, target 
 	// xcore.Dial binds the passed context to the ENTIRE stream lifetime (not just dial).
 	// Decouple from caller's short-lived dialCtx so canceling dialCtx right after DialTCP returns
 	// does not immediately kill the active Xray stream; cancel strictly on conn.Close().
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	streamCtx, streamCancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, streamCancel)
 	conn, err := xcore.Dial(streamCtx, inst, toXrayDest(xnet.Network_TCP, target))
+	if !stop() || ctx.Err() != nil {
+		streamCancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		streamCancel()
 		return nil, wrapProxyTransportError(fmt.Errorf("xray dial tcp (%s): %w", x.cfg.Protocol, err))
@@ -308,8 +328,19 @@ func (x *XrayOutbound) DialUDP(ctx context.Context, phys PhysicalDialer, target 
 	if err != nil {
 		return nil, err
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	streamCtx, streamCancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, streamCancel)
 	conn, err := xcore.Dial(streamCtx, inst, toXrayDest(xnet.Network_UDP, target))
+	if !stop() || ctx.Err() != nil {
+		streamCancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		streamCancel()
 		return nil, wrapProxyTransportError(fmt.Errorf("xray dial udp (%s): %w", x.cfg.Protocol, err))
@@ -318,7 +349,66 @@ func (x *XrayOutbound) DialUDP(ctx context.Context, phys PhysicalDialer, target 
 }
 
 func (x *XrayOutbound) Probe(ctx context.Context, phys PhysicalDialer) error {
+	// A URL Test may cover hundreds of cold members. Do not pin an Xray
+	// instance for every member just because it was measured.
+	if phys == nil || phys.NetHandle() == 0 {
+		return wrapProxyTransportError(fmt.Errorf("physical network unavailable"))
+	}
+	x.mu.Lock()
+	slot := x.slots[phys.NetKind()]
+	warm := slot != nil && slot.handle == phys.NetHandle()
+	closed := x.closed
+	x.mu.Unlock()
+	if closed || ctx.Err() != nil {
+		return wrapProxyTransportError(fmt.Errorf("probe no longer active"))
+	}
+	if !warm {
+		temp := buildXrayOutbound(x.cfg)
+		defer temp.Close()
+		return probeHttp204ViaOutbound(ctx, temp, phys)
+	}
 	return probeHttp204ViaOutbound(ctx, x, phys)
+}
+
+// Detach before publishing the new network. Close only the captured old instances.
+func (x *XrayOutbound) updateHandles(ns NetworkState) func() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	prev := x.previous
+	x.previous = ns
+	x.handles = &[2]uint64{ns.Wifi.Handle, ns.Cellular.Handle}
+	var old []*xraySlotInstance
+	for kind, slot := range x.slots {
+		if (kind == KindWifi && (slot.handle != ns.Wifi.Handle || (prev.Wifi.Handle == slot.handle && invalidPath(routeKey{node: x.cfg.ID, handle: slot.handle}, x.cfg.Host, prev.Wifi, ns.Wifi)))) || (kind == KindCellular && (slot.handle != ns.Cellular.Handle || (prev.Cellular.Handle == slot.handle && invalidPath(routeKey{node: x.cfg.ID, handle: slot.handle}, x.cfg.Host, prev.Cellular, ns.Cellular)))) {
+			delete(x.slots, kind)
+			old = append(old, slot)
+		}
+	}
+	if len(old) == 0 {
+		return nil
+	}
+	return func() {
+		for _, slot := range old {
+			xrayDialerInst.unregister(slot.token)
+			_ = slot.inst.Close()
+		}
+	}
+}
+
+func (x *XrayOutbound) releaseUnusedPaths(paths map[PathHealthKey]bool) {
+	x.mu.Lock()
+	var removed []*xraySlotInstance
+	for kind, slot := range x.slots {
+		if !paths[PathHealthKey{Kind: kind, NodeID: x.cfg.ID}] {
+			delete(x.slots, kind)
+			removed = append(removed, slot)
+		}
+	}
+	x.mu.Unlock()
+	for _, slot := range removed {
+		xrayDialerInst.unregister(slot.token)
+		_ = slot.inst.Close()
+	}
 }
 
 func (x *XrayOutbound) Close() error {
@@ -354,6 +444,9 @@ func parseAlpnList(raw string) []string {
 // buildXrayClientConfigJSON compiles ProxyNodeConfig into a self-contained Xray-core JSON config
 // with zero inbounds and one outbound tagged "proxy" bound to sockopt.interface = ifaceToken.
 func buildXrayClientConfigJSON(cfg ProxyNodeConfig, ifaceToken string) ([]byte, error) {
+	if !validProxySecurity(cfg) {
+		return nil, fmt.Errorf("unsupported transport security")
+	}
 	proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 	if proto == "hy2" {
 		proto = "hysteria2"
@@ -662,7 +755,7 @@ func applyCommonTransportAndSecurity(stream map[string]any, cfg ProxyNodeConfig,
 			"shortId":     strings.TrimSpace(cfg.ShortID),
 			"spiderX":     spx,
 		}
-	default:
+	case "none":
 		stream["security"] = "none"
 	}
 }

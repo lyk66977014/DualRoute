@@ -45,12 +45,18 @@ class DualRouteTileService : TileService() {
                     )
                     startActivityAndCollapse(pi)
                 } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launch)
+                    launchLegacy(launch)
                 }
             }
         }
         syncTile()
+    }
+
+    // API 33 has no PendingIntent overload. Only the pre-34 branch calls this.
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    @Suppress("DEPRECATION")
+    private fun launchLegacy(intent: Intent) {
+        if (Build.VERSION.SDK_INT < 34) startActivityAndCollapse(intent)
     }
 
     private fun syncTile() {
@@ -62,12 +68,10 @@ class DualRouteTileService : TileService() {
             if (st.running) R.drawable.ic_tile_dualroute_on else R.drawable.ic_tile_dualroute_off,
         )
         tile.label = "双网路由"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (st.running) {
-                if (st.managedAppCount > 0) "已托管 ${st.managedAppCount} 应用" else "待机中"
-            } else {
-                "已关闭"
-            }
+        tile.subtitle = when {
+            !st.running -> "已关闭"
+            st.managedAppCount > 0 -> "已托管 ${st.managedAppCount} 应用"
+            else -> "待机中"
         }
         tile.updateTile()
     }

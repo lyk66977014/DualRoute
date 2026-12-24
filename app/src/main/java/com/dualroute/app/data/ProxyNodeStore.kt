@@ -1,5 +1,6 @@
 package com.dualroute.app.data
 
+import com.dualroute.app.model.acceptsSecurity
 import android.content.Context
 import android.util.Log
 import com.dualroute.app.model.DEFAULT_URL_TEST_INTERVAL_SEC
@@ -190,6 +191,7 @@ class ProxyNodeStore internal constructor(
     private val sharedState: StoreRuntimeState,
     private val atomicReplace: AtomicFileReplacer = ::defaultAtomicFileReplace,
     private val onLogWarn: (String) -> Unit = { msg -> Log.w(TAG, msg) },
+    private val policies: PolicyStore? = null,
     private val onLogError: (String) -> Unit = { msg -> Log.e(TAG, msg) },
 ) {
 
@@ -203,9 +205,11 @@ class ProxyNodeStore internal constructor(
             masterKeyUri = MASTER_KEY_URI,
         ),
         sharedState = globalState,
+        policies = PolicyStore(context),
     )
 
     internal class StoreRuntimeState {
+        val refreshTickets = mutableMapOf<String, String>()
         val lock = Mutex()
         val nodesFlow = MutableStateFlow<List<ProxyNodeConfig>>(emptyList())
         val subsFlow = MutableStateFlow<List<SubscriptionConfig>>(emptyList())
@@ -214,6 +218,9 @@ class ProxyNodeStore internal constructor(
 
         @Volatile
         var loadedOnce = false
+
+        @Volatile
+        var catalogRevision = 0L
 
         @Volatile
         var subsLoadedOnce = false
@@ -247,6 +254,150 @@ class ProxyNodeStore internal constructor(
     private val storeFile: File get() = File(baseDir, STORE_FILE_NAME)
     private val subsFile: File get() = File(baseDir, SUBS_FILE_NAME)
     private val groupsFile: File get() = File(baseDir, GROUPS_FILE_NAME)
+
+    private val journal by lazy {
+        CatalogJournal(baseDir, listOf(storeFile, subsFile, groupsFile).flatMap { listOf(it, backupFileOf(it)) })
+    }
+
+    private suspend fun <T> locked(block: suspend () -> T): T = sharedState.lock.withLock {
+        if (journal.pending()) {
+            journal.recover(policies?.committedTransaction())
+            sharedState.loadedOnce = false
+            sharedState.groupsLoadedOnce = false
+            sharedState.subsLoadedOnce = false
+        }
+        block()
+    }
+
+    private suspend fun <T> replaceCatalogLocked(
+        nodes: List<ProxyNodeConfig>, subs: List<SubscriptionConfig>, groups: List<ProxyGroupConfig>,
+        commit: suspend (String) -> T,
+    ): T = withContext(kotlinx.coroutines.NonCancellable) {
+        assertWritableLocked()
+        require(nodes.distinctBy { it.id }.size == nodes.size && groups.distinctBy { it.id }.size == groups.size &&
+            subs.distinctBy { it.id }.size == subs.size) { "配置包含重复 ID" }
+        val transaction = journal.begin()
+        val result = try {
+            writeNodesLocked(nodes)
+            writeSubsLocked(subs)
+            writeGroupsLocked(groups)
+            // Never mix pre-import credentials with the newly committed rules.
+            for (file in listOf(storeFile, subsFile, groupsFile)) {
+                val tmp = File(baseDir, file.name + ".mirror")
+                try {
+                    writeFileDurable(tmp, file.readBytes())
+                    atomicReplace(tmp, backupFileOf(file))
+                } finally { tmp.delete() }
+            }
+            commit(transaction)
+        } catch (ex: Throwable) {
+            journal.recover(policies?.committedTransaction())
+            throw ex
+        }
+        // The rule store now owns this generation. Never undo a committed generation.
+        journal.recover(transaction)
+        sharedState.nodesFlow.value = nodes
+        sharedState.subsFlow.value = subs
+        sharedState.groupsFlow.value = groups
+        sharedState.loadedOnce = true
+        sharedState.groupsLoadedOnce = true
+        sharedState.subsLoadedOnce = true
+        sharedState.refreshTickets.clear()
+        result
+    }
+
+    internal suspend fun exportPortable(password: CharArray): ByteArray = withContext(Dispatchers.IO) {
+        val plain = locked {
+            assertWritableLocked()
+            val root = JSONObject(requireNotNull(policies).exportBackupJson(portable = true))
+            root.put("nodes", JSONArray(encodeNodes(readNodesOrThrowLocked())))
+            root.put("subscriptions", JSONArray(encodeSubs(readSubsOrThrowLocked())))
+            root.put("proxyGroups", JSONArray(encodeGroups(readGroupsOrThrowLocked())))
+            validateBackup(root, true)
+            root.toString().toByteArray()
+        }
+        try { PortableBackup.seal(plain, password) } finally { plain.fill(0) }
+    }
+
+    internal suspend fun restorePortable(file: ByteArray, password: CharArray): BackupRestoreSummary =
+        withContext(Dispatchers.IO) {
+            val plain = PortableBackup.open(file, password)
+            val root = try { JSONObject(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
+            restoreRoot(root, true)
+        }
+
+    internal suspend fun restoreLegacy(text: String): BackupRestoreSummary = withContext(Dispatchers.IO) {
+        restoreRoot(JSONObject(text.trim()), false)
+    }
+
+    private suspend fun restoreRoot(root: JSONObject, full: Boolean): BackupRestoreSummary = locked {
+        val ps = requireNotNull(policies)
+        validateBackup(root, full)
+        require(if (full) root.getInt("schemaVersion") == 8 else root.optInt("schemaVersion", 1) in 1..7)
+        val rawGroups = if (full || root.has("proxyGroups")) root.getJSONArray("proxyGroups") else JSONArray()
+        val rawSubs = if (full || root.has("subscriptions")) root.getJSONArray("subscriptions") else JSONArray()
+        val groups = decodeGroups(rawGroups.toString())
+        val subs = decodeSubs(rawSubs.toString())
+        require(groups.size == rawGroups.length() && subs.size == rawSubs.length())
+        require(subs.all { it.url.startsWith("https://", true) || it.url.startsWith("http://", true) })
+        val nodes = if (full) {
+            val raw = root.getJSONArray("nodes")
+            for (i in 0 until raw.length()) {
+                val node = raw.getJSONObject(i)
+                require(ProxyProtocol.entries.any { it.key == node.getString("protocol") })
+            }
+            decodeNodes(raw.toString()).also { require(it.size == raw.length()) }
+        } else null
+        assertWritableLocked()
+        val oldNodes = readNodesOrThrowLocked()
+        val oldSubs = readSubsOrThrowLocked()
+        val oldGroups = readGroupsOrThrowLocked()
+        val finalNodes = nodes ?: oldNodes
+        val finalSubs = if (full) subs else oldSubs.filterNot { o -> subs.any { it.id == o.id } } + subs
+        val finalGroups = if (full) groups else oldGroups.filterNot { o -> groups.any { it.id == o.id } } + groups
+        val available = finalNodes.mapTo(hashSetOf()) { it.id }
+        finalGroups.forEach { available += it.refId }
+        val referenced = groups.flatMap { it.nodeIds }.toMutableSet()
+        val rawRules = root.optJSONObject("rules")
+        val rules = PolicyStore.decodeRules(rawRules?.toString().orEmpty()).values +
+            PolicyStore.decodeTemplates(root.optJSONArray("routingTemplates") ?: JSONArray()).map { it.rule }
+        for (rule in rules) {
+            referenced.addAll(rule.wifiOutbound.nodeIds)
+            referenced.addAll(rule.cellularOutbound.nodeIds)
+        }
+        val missing = (referenced - available).size +
+            groups.flatMap { it.subscriptionIds }.toSet().minus(finalSubs.map { it.id }.toSet()).size
+        replaceCatalogLocked(finalNodes, finalSubs, finalGroups) { tx ->
+            ps.applyBackup(root, tx, full)
+        }.copy(unresolvedCount = missing, nodeCount = nodes?.size ?: 0)
+    }
+
+    internal suspend fun beginRefresh(sub: SubscriptionConfig): String = withContext(Dispatchers.IO) {
+        locked {
+            assertWritableLocked()
+            require(readSubsOrThrowLocked().any { it == sub }) { "订阅已变更，请重新选择" }
+            java.util.UUID.randomUUID().toString().also { sharedState.refreshTickets[sub.id] = it }
+        }
+    }
+
+    private suspend fun updateCatalogLocked(nodes: List<ProxyNodeConfig>, subs: List<SubscriptionConfig>,
+        removedIds: List<String>, changedSub: String) {
+        val removed = removedIds.toSet()
+        val groups = readGroupsOrThrowLocked().map { g -> g.copy(nodeIds = g.nodeIds.filterNot(removed::contains)) }
+        val otherTickets = sharedState.refreshTickets.filterKeys { it != changedSub }
+        replaceCatalogLocked(nodes, subs, groups) { tx -> policies?.commitRemoved(removed, tx) }
+        sharedState.refreshTickets.putAll(otherTickets)
+    }
+
+    // Read rules and both catalogs under one transaction boundary. A router
+    // restart concurrent with an import must see either generation in full.
+    internal suspend fun <T> runtimeSnapshot(
+        build: (AppSettings, () -> List<ProxyNodeConfig>, () -> List<ProxyGroupConfig>) -> T
+    ): T = locked {
+        build(requireNotNull(policies).currentSettings(),
+            { readStoreSafeLocked("nodes", storeFile, AAD_NODES, ::decodeNodes).orEmpty() },
+            { readStoreSafeLocked("groups", groupsFile, AAD_GROUPS, ::decodeGroups).orEmpty() })
+    }
 
     private fun backupFileOf(target: File): File = File(baseDir, "${target.name}.bak")
 
@@ -305,7 +456,8 @@ class ProxyNodeStore internal constructor(
      * Restores full data and lifts the write lock if a transient Keystore error has cleared.
      */
     suspend fun retryUnlock(): Result<Unit> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
+            sharedState.catalogRevision++
             cryptoBackend.resetCache()
             sharedState.loadedOnce = false
             sharedState.subsLoadedOnce = false
@@ -343,8 +495,23 @@ class ProxyNodeStore internal constructor(
         }
     }
 
+    internal val catalogRevision: Long get() = sharedState.catalogRevision
+
+    // Drop UI references only. Applied snapshots retain their immutable catalog until replaced.
+    internal suspend fun releaseIdleCatalog() {
+        locked {
+            if (sharedState.healthFlow.value.isLocked) return@locked
+            sharedState.nodesFlow.value = emptyList()
+            sharedState.groupsFlow.value = emptyList()
+            sharedState.subsFlow.value = emptyList()
+            sharedState.loadedOnce = false
+            sharedState.groupsLoadedOnce = false
+            sharedState.subsLoadedOnce = false
+        }
+    }
+
     suspend fun currentNodes(): List<ProxyNodeConfig> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             if (!sharedState.loadedOnce) {
                 val read = readStoreSafeLocked("nodes", storeFile, AAD_NODES, ::decodeNodes)
                 if (read != null) {
@@ -357,7 +524,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun currentSubscriptions(): List<SubscriptionConfig> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             if (!sharedState.subsLoadedOnce) {
                 val read = readStoreSafeLocked("subscriptions", subsFile, AAD_SUBS, ::decodeSubs)
                 if (read != null) {
@@ -370,7 +537,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun currentGroups(): List<ProxyGroupConfig> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             if (!sharedState.groupsLoadedOnce) {
                 val read = readStoreSafeLocked("groups", groupsFile, AAD_GROUPS, ::decodeGroups)
                 if (read != null) {
@@ -382,8 +549,33 @@ class ProxyNodeStore internal constructor(
         }
     }
 
+    internal suspend fun ensureCandidateGroups(sets: List<List<String>>) = withContext(Dispatchers.IO) {
+        locked {
+            assertWritableLocked()
+            val groups = readGroupsOrThrowLocked().toMutableList()
+            val original = groups.size
+            val refs = sets.associateWith { ids ->
+                val existing = groups.firstOrNull { it.id.startsWith("legacy-") &&
+                    it.mode == com.dualroute.app.model.ProxyGroupMode.MANUAL && it.nodeIds == ids }
+                val group = existing ?: ProxyGroupConfig(
+                    id = "legacy-" + java.util.UUID.randomUUID(),
+                    name = "原有故障转移 ${groups.size + 1}",
+                    mode = com.dualroute.app.model.ProxyGroupMode.MANUAL,
+                    useManualNodes = true, nodeIds = ids,
+                ).also(groups::add)
+                group.refId
+            }
+            if (groups.size != original) {
+                writeGroupsLocked(groups)
+                sharedState.groupsFlow.value = groups
+                sharedState.groupsLoadedOnce = true
+            }
+            refs
+        }
+    }
+
     suspend fun saveGroup(group: ProxyGroupConfig) = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val list = readGroupsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == group.id }
@@ -395,40 +587,23 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun deleteGroup(groupId: String) = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
-            val list = readGroupsOrThrowLocked().filterNot { it.id == groupId }
-            writeGroupsLocked(list)
-            sharedState.groupsFlow.value = list
-            sharedState.groupsLoadedOnce = true
-        }
-    }
-
-    suspend fun pruneNodeIdsFromGroups(removedIds: Set<String>) = withContext(Dispatchers.IO) {
-        if (removedIds.isEmpty()) return@withContext
-        sharedState.lock.withLock {
-            assertWritableLocked()
-            val existing = readGroupsOrThrowLocked()
-            var changed = false
-            val updated = existing.map { g ->
-                val kept = g.nodeIds.filterNot { it in removedIds }
-                if (kept.size != g.nodeIds.size) {
-                    changed = true
-                    g.copy(nodeIds = kept)
-                } else g
+            val groups = readGroupsOrThrowLocked().filterNot { it.id == groupId }
+            val tickets = sharedState.refreshTickets.toMap()
+            replaceCatalogLocked(readNodesOrThrowLocked(), readSubsOrThrowLocked(), groups) { tx ->
+                policies?.commitRemoved(setOf(com.dualroute.app.model.PROXY_GROUP_REF_PREFIX + groupId), tx)
             }
-            if (changed) {
-                writeGroupsLocked(updated)
-                sharedState.groupsFlow.value = updated
-                sharedState.groupsLoadedOnce = true
-            }
+            sharedState.refreshTickets.putAll(tickets)
         }
     }
 
     suspend fun saveNode(node: ProxyNodeConfig) = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val list = readNodesOrThrowLocked().toMutableList()
+            require(node.protocol.acceptsSecurity(node.security)) { "节点的安全设置不受支持" }
+            val priorSub = list.firstOrNull { it.id == node.id }?.subscriptionId
             val idx = list.indexOfFirst { it.id == node.id }
             if (idx >= 0) {
                 list[idx] = node
@@ -436,6 +611,8 @@ class ProxyNodeStore internal constructor(
                 list.add(node)
             }
             writeNodesLocked(list)
+            priorSub?.let { sharedState.refreshTickets.remove(it) }
+            sharedState.refreshTickets.remove(node.subscriptionId)
             sharedState.nodesFlow.value = list
             sharedState.loadedOnce = true
         }
@@ -443,33 +620,35 @@ class ProxyNodeStore internal constructor(
 
     suspend fun addNodesBatch(newNodes: List<ProxyNodeConfig>) = withContext(Dispatchers.IO) {
         if (newNodes.isEmpty()) return@withContext
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val list = readNodesOrThrowLocked().toMutableList()
+            require(newNodes.all { it.protocol.acceptsSecurity(it.security) })
             list.addAll(newNodes)
             writeNodesLocked(list)
+            newNodes.forEach { sharedState.refreshTickets.remove(it.subscriptionId) }
             sharedState.nodesFlow.value = list
             sharedState.loadedOnce = true
         }
     }
 
     suspend fun deleteNode(id: String) = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
-            val list = readNodesOrThrowLocked().filterNot { it.id == id }
-            writeNodesLocked(list)
-            sharedState.nodesFlow.value = list
-            sharedState.loadedOnce = true
+            val nodes = readNodesOrThrowLocked()
+            val subId = nodes.firstOrNull { it.id == id }?.subscriptionId.orEmpty()
+            updateCatalogLocked(nodes.filterNot { it.id == id }, readSubsOrThrowLocked(), listOf(id), subId)
         }
     }
 
     suspend fun saveSubscription(sub: SubscriptionConfig) = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val list = readSubsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == sub.id }
             if (idx >= 0) list[idx] = sub else list.add(sub)
             writeSubsLocked(list)
+            sharedState.refreshTickets.remove(sub.id)
             sharedState.subsFlow.value = list
             sharedState.subsLoadedOnce = true
         }
@@ -483,47 +662,38 @@ class ProxyNodeStore internal constructor(
     suspend fun replaceSubscriptionNodes(
         sub: SubscriptionConfig,
         newNodes: List<ProxyNodeConfig>,
+        ticket: String? = null,
     ): List<String> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val existing = readNodesOrThrowLocked()
             val subs = readSubsOrThrowLocked().toMutableList()
             val oldSubNodes = existing.filter { it.subscriptionId == sub.id }
             val keptOther = existing.filterNot { it.subscriptionId == sub.id }
 
-            // Preserve existing node IDs across refresh:
-            // Pass 1: exact (protocol, host, port, name)
-            // Pass 2: same (protocol, name) - handles server IP/port rotation with stable node label
-            // Pass 3: same (protocol, host, port) - handles minor label rename on same server
+            val current = subs.singleOrNull { it.id == sub.id }
+            require(current != null && current.url == sub.url && current.userAgent == sub.userAgent &&
+                current.name == sub.name && (ticket == null || sharedState.refreshTickets[sub.id] == ticket)) {
+                "订阅已变更，已忽略过期结果"
+            }
+            require(newNodes.all { it.subscriptionId == sub.id && it.protocol.acceptsSecurity(it.security) })
             val remainingOld = oldSubNodes.toMutableList()
             val matchedIds = arrayOfNulls<String>(newNodes.size)
-
-            fun claimOld(predicate: (ProxyNodeConfig, ProxyNodeConfig) -> Boolean) {
-                for (i in newNodes.indices) {
-                    if (matchedIds[i] != null) continue
-                    val nn = newNodes[i]
-                    val oldIdx = remainingOld.indexOfFirst { old -> predicate(old, nn) }
-                    if (oldIdx >= 0) {
-                        matchedIds[i] = remainingOld.removeAt(oldIdx).id
-                    }
+            // Only reuse an ID when the match is unique in both directions.
+            fun claim(key: (ProxyNodeConfig) -> List<Any>) {
+                val old = remainingOld.groupBy(key)
+                val incoming = newNodes.indices.filter { matchedIds[it] == null }.groupBy { key(newNodes[it]) }
+                for ((k, indices) in incoming) {
+                    val i = indices.singleOrNull() ?: continue
+                    val match = old[k]?.singleOrNull() ?: continue
+                    matchedIds[i] = match.id
+                    remainingOld.remove(match)
                 }
             }
-            claimOld { o, n ->
-                o.protocol == n.protocol &&
-                    o.host.equals(n.host, ignoreCase = true) &&
-                    o.port == n.port &&
-                    o.name.trim() == n.name.trim()
-            }
-            claimOld { o, n ->
-                o.protocol == n.protocol &&
-                    o.name.trim().isNotEmpty() &&
-                    o.name.trim() == n.name.trim()
-            }
-            claimOld { o, n ->
-                o.protocol == n.protocol &&
-                    o.host.equals(n.host, ignoreCase = true) &&
-                    o.port == n.port
-            }
+            fun identity(n: ProxyNodeConfig) = listOf(n.protocol, n.username, n.password, n.uuid)
+            claim { identity(it) + listOf(it.host.lowercase(), it.port, it.name.trim()) }
+            claim { identity(it) + listOf(it.host.lowercase(), it.port) }
+            claim { identity(it) + it.name.trim() }
 
             val stabilizedNewNodes = newNodes.mapIndexed { idx, nn ->
                 val preservedId = matchedIds[idx]
@@ -532,20 +702,13 @@ class ProxyNodeStore internal constructor(
             val removedIds = remainingOld.map { it.id }
 
             val merged = keptOther + stabilizedNewNodes
-            writeNodesLocked(merged)
-            sharedState.nodesFlow.value = merged
-            sharedState.loadedOnce = true
-
             val updatedSub = sub.copy(
                 lastUpdatedAt = System.currentTimeMillis(),
                 nodeCount = stabilizedNewNodes.size,
             )
             val idx = subs.indexOfFirst { it.id == sub.id }
-            if (idx >= 0) subs[idx] = updatedSub else subs.add(updatedSub)
-            writeSubsLocked(subs)
-            sharedState.subsFlow.value = subs
-            sharedState.subsLoadedOnce = true
-
+            subs[idx] = updatedSub
+            updateCatalogLocked(merged, subs, removedIds, sub.id)
             removedIds
         }
     }
@@ -554,20 +717,14 @@ class ProxyNodeStore internal constructor(
      * Deletes subscription [subId] and all nodes imported from it. Returns IDs of deleted nodes.
      */
     suspend fun deleteSubscription(subId: String): List<String> = withContext(Dispatchers.IO) {
-        sharedState.lock.withLock {
+        locked {
             assertWritableLocked()
             val subs = readSubsOrThrowLocked().filterNot { it.id == subId }
             val existing = readNodesOrThrowLocked()
             val removedIds = existing.filter { it.subscriptionId == subId }.map { it.id }
             val kept = existing.filterNot { it.subscriptionId == subId }
 
-            writeSubsLocked(subs)
-            sharedState.subsFlow.value = subs
-            sharedState.subsLoadedOnce = true
-
-            writeNodesLocked(kept)
-            sharedState.nodesFlow.value = kept
-            sharedState.loadedOnce = true
+            updateCatalogLocked(kept, subs, removedIds, subId)
             removedIds
         }
     }
@@ -674,6 +831,7 @@ class ProxyNodeStore internal constructor(
 
     private fun writeNodesLocked(list: List<ProxyNodeConfig>) {
         val plain = encodeNodes(list).toByteArray(StandardCharsets.UTF_8)
+        sharedState.catalogRevision++
         writeAtomicEncrypted(storeFile, plain, AAD_NODES)
         recordStoreSuccessLocked("nodes")
     }
@@ -686,6 +844,7 @@ class ProxyNodeStore internal constructor(
 
     private fun writeGroupsLocked(list: List<ProxyGroupConfig>) {
         val plain = encodeGroups(list).toByteArray(StandardCharsets.UTF_8)
+        sharedState.catalogRevision++
         writeAtomicEncrypted(groupsFile, plain, AAD_GROUPS)
         recordStoreSuccessLocked("groups")
     }
@@ -793,7 +952,11 @@ class ProxyNodeStore internal constructor(
             val host = o.optString("host")
             val port = o.optInt("port", 0)
             if (id.isBlank() || host.isBlank() || port !in 1..65535) continue
-            val protocol = ProxyProtocol.fromKey(o.optString("protocol"))
+            val key = o.optString("protocol").lowercase()
+            require(key in ProxyProtocol.entries.map { it.key } || key in setOf("https","socks","hy2","hysteria","ss"))
+            val protocol = ProxyProtocol.fromKey(key)
+            val mode = o.optString("security").ifBlank { if (key == "https" || protocol == ProxyProtocol.TROJAN) "tls" else "none" }
+            require(key != "https" || mode.equals("tls", true))
             out.add(
                 ProxyNodeConfig(
                     id = id,
@@ -808,7 +971,7 @@ class ProxyNodeStore internal constructor(
                     flow = o.optString("flow"),
                     encryption = o.optString("encryption"),
                     network = o.optString("network").ifBlank { "tcp" },
-                    security = o.optString("security").ifBlank { "none" },
+                    security = mode,
                     sni = o.optString("sni"),
                     fingerprint = o.optString("fingerprint"),
                     publicKey = o.optString("publicKey"),

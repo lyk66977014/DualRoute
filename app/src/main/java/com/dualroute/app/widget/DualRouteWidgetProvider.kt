@@ -238,9 +238,9 @@ object DualRouteWidgetUpdater {
         val mb = kb * 1024.0
         val gb = mb * 1024.0
         return when {
-            bytes >= gb -> String.format("%.2f GB", bytes / gb)
-            bytes >= mb -> String.format("%.1f MB", bytes / mb)
-            bytes >= kb -> String.format("%.0f KB", bytes / kb)
+            bytes >= gb -> String.format(java.util.Locale.getDefault(), "%.2f GB", bytes / gb)
+            bytes >= mb -> String.format(java.util.Locale.getDefault(), "%.1f MB", bytes / mb)
+            bytes >= kb -> String.format(java.util.Locale.getDefault(), "%.0f KB", bytes / kb)
             else -> "$bytes B"
         }
     }

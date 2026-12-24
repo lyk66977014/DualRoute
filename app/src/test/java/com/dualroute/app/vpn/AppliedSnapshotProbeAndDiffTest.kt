@@ -27,6 +27,62 @@ class AppliedSnapshotProbeAndDiffTest {
         )
 
     @Test
+    fun onlyLiveBindingsCreateDemandAndDeduplicateCandidates() {
+        val nodes = (1..500).map { node("n$it") }
+        val stored = AppRoutingRule(policy = AppNetworkPolicy.CELLULAR_ONLY,
+            wifiOutbound = OutboundRef(OutboundType.PROXY, listOf("n4", "n7")))
+        assertFalse(stored.requiresProxy())
+        assertTrue(runtimeNodes(nodes, listOf(stored)).isEmpty())
+        val preferred = stored.copy(policy = AppNetworkPolicy.CELLULAR_FIRST)
+        assertTrue(preferred.requiresProxy())
+        assertEquals(listOf("n4", "n7"), runtimeNodes(nodes, listOf(preferred, preferred)).map { it.id })
+        val missing = preferred.copy(wifiOutbound = OutboundRef(OutboundType.PROXY, emptyList()))
+        assertTrue(missing.requiresProxy())
+        assertTrue(runtimeNodes(nodes, listOf(missing)).isEmpty())
+    }
+
+    @Test
+    fun automaticProbesOnlyUseLiveUrlTestGroupsOnBoundNetworks() {
+        val group = ProxyGroupConfig(id = "g", name = "test", mode = ProxyGroupMode.URL_TEST, intervalSec = 60)
+        val rule = AppRoutingRule(policy = AppNetworkPolicy.CELLULAR_FIRST,
+            wifiOutbound = OutboundRef(OutboundType.PROXY, listOf(group.refId)))
+        val snapshot = AppliedRuntimeSnapshot(rules = mapOf("pkg" to rule), managedPackages = setOf("pkg"),
+            groups = listOf(group, group.copy(id = "unused")), proxyFeatureEnabled = true)
+        assertEquals(listOf(GroupProbe(group, true, false)), snapshot.automaticGroups())
+        assertTrue(snapshot.copy(managedPackages = emptySet()).automaticGroups().isEmpty())
+        // A historical per-group manual interval no longer overrides global settings.
+        assertEquals(1, snapshot.copy(groups = listOf(group.copy(intervalSec = 0))).automaticGroups().size)
+        assertTrue(snapshot.copy(probeMinutes = 0).automaticGroups().isEmpty())
+        assertTrue(snapshot.copy(groups = listOf(group.copy(mode = ProxyGroupMode.MANUAL))).automaticGroups().isEmpty())
+        assertTrue(snapshot.copy(rules = mapOf("pkg" to rule.copy(policy = AppNetworkPolicy.CELLULAR_ONLY))).automaticGroups().isEmpty())
+    }
+
+    @Test
+    fun oldDisabledBindingsRequireConfirmation() {
+        val store = com.dualroute.app.data.PolicyStore
+        val rule = AppRoutingRule(wifiOutbound = OutboundRef(OutboundType.PROXY, listOf("n1")))
+        assertTrue(store.needsProxyMigration(null, listOf(rule)))
+        assertTrue(store.needsProxyMigration(false, listOf(rule)))
+        assertFalse(store.needsProxyMigration(true, listOf(rule)))
+        assertFalse(store.needsProxyMigration(false, listOf(AppRoutingRule())))
+    }
+
+    @Test
+    fun editingAnInactiveSlotOrFallbackDoesNotResetLiveConnections() {
+        val pkg = "com.demo.app"
+        val strict = AppRoutingRule(policy = AppNetworkPolicy.CELLULAR_ONLY)
+        val applied = AppliedRuntimeSnapshot(rules = mapOf(pkg to strict), proxyFeatureEnabled = true)
+        val savedWifi = OutboundRef(OutboundType.PROXY, listOf("n1"))
+        val updated = applied.copy(
+            rules = mapOf(pkg to strict.copy(wifiOutbound = savedWifi, fallbackOnProxyFailure = false)),
+            nodes = listOf(node("n1")),
+        )
+        assertTrue(AppliedSnapshotHelper.computeAffectedPackagesForReset(applied, updated).isEmpty())
+        val preferred = updated.copy(rules = mapOf(pkg to updated.rules.getValue(pkg).copy(policy = AppNetworkPolicy.WIFI_FIRST)))
+        assertEquals(setOf(pkg), AppliedSnapshotHelper.computeAffectedPackagesForReset(updated, preferred))
+    }
+
+    @Test
     fun probeCandidateResolution_readsOnlyAppliedSnapshot_ignoresUnappliedPendingEdits() {
         val n1 = node("n1")
         val n2 = node("n2")
@@ -112,5 +168,21 @@ class AppliedSnapshotProbeAndDiffTest {
         // Unchanged restart affects zero packages
         val affectedNone = AppliedSnapshotHelper.computeAffectedPackagesForReset(oldSnap, oldSnap)
         assertTrue(affectedNone.isEmpty())
+    }
+
+    @Test fun groupClockIgnoresOtherGroupsAndIdleNetworks() {
+        val g = ProxyGroupConfig(id = "g", name = "test", mode = ProxyGroupMode.URL_TEST, intervalSec = 60)
+        val task = GroupProbe(g, true, true)
+        val clock = GroupProbeClock(600_000L)
+        val counts = mutableMapOf("WIFI:group:other" to 9L)
+        assertEquals(null, clock.take(task, counts, 0))
+        counts["WIFI:group:g"] = 1
+        assertEquals(GroupProbe(g,true,false), clock.take(task, counts, 1))
+        counts["WIFI:group:g"] = 2
+        counts["CELLULAR:group:g"] = 1
+        assertEquals(GroupProbe(g,false,true), clock.take(task, counts, 2))
+        assertEquals(null, clock.take(task, counts, 600_002))
+        counts["WIFI:group:g"] = 3
+        assertEquals(GroupProbe(g,true,false), clock.take(task, counts, 600_003))
     }
 }

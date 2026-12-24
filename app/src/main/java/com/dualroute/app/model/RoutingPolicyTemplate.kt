@@ -1,6 +1,14 @@
 package com.dualroute.app.model
 
-data class RoutingPolicyTemplate(val id: String, val name: String, val rule: AppRoutingRule)
+data class RoutingPolicyTemplate(val id: String, val name: String, val rule: AppRoutingRule) {
+    // Keep the full draft in storage. Only fields shown for this policy travel to another app.
+    fun applicationPatch() = RoutingPolicyPatch(
+        policy = rule.policy,
+        wifiOutbound = rule.wifiOutbound.takeIf { rule.policy.usesWifiOutbound },
+        cellularOutbound = rule.cellularOutbound.takeIf { rule.policy.usesCellularOutbound },
+        fallbackOnProxyFailure = rule.fallbackOnProxyFailure.takeIf { rule.hasPreferredProxyBinding },
+    )
+}
 
 /** A null field leaves that part of each existing application rule untouched. */
 data class RoutingPolicyPatch(

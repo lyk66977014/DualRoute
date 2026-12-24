@@ -46,9 +46,9 @@ type failingOutbound struct {
 	id string
 }
 
-func (f *failingOutbound) ID() string                                                      { return "node:" + f.id }
-func (f *failingOutbound) Protocol() string                                                { return "socks5" }
-func (f *failingOutbound) SupportsUDP() bool                                               { return false }
+func (f *failingOutbound) ID() string        { return "node:" + f.id }
+func (f *failingOutbound) Protocol() string  { return "socks5" }
+func (f *failingOutbound) SupportsUDP() bool { return false }
 func (f *failingOutbound) DialTCP(context.Context, PhysicalDialer, TargetAddr) (net.Conn, error) {
 	return nil, wrapProxyTransportError(errors.New("simulated outage"))
 }
@@ -141,9 +141,12 @@ func TestTelegramProxyRoutingMatrix(t *testing.T) {
 	// 4. Verify ResetConnectionsForNodeRecovery resets cellular fallback conn when n1 recovers
 	fbConn := &mockCloser{}
 	primaryConn := &mockCloser{}
-	r.TrackConn(10010, RouteDecision{Kind: KindCellular, Handle: 202, OutboundID: OutboundIDDirect, PathKey: "CELLULAR:direct"}, PolicyWifiFirst, fbConn)
+	r.TrackConn(10010, RouteDecision{Kind: KindCellular, Handle: 202, OutboundID: OutboundIDDirect, PathKey: "CELLULAR:direct", RuleGen: r.uidRuleGens[10010]}, PolicyWifiFirst, fbConn)
 	r.TrackConn(10010, RouteDecision{Kind: KindWifi, Handle: 101, OutboundID: "node:n1", NodeID: "n1", PathKey: "WIFI:node:n1"}, PolicyWifiFirst, primaryConn)
 
+	r.health.mu.Lock()
+	r.health.getOrCreateLocked(PathHealthKey{Kind: KindWifi, NodeID: "n1"}).state = HealthHealthy
+	r.health.mu.Unlock()
 	closed := r.ResetConnectionsForNodeRecovery(KindWifi, "n1")
 	if closed != 1 || !fbConn.closed || primaryConn.closed {
 		t.Fatalf("unexpected node recovery reset: closed=%d fb=%v primary=%v", closed, fbConn.closed, primaryConn.closed)

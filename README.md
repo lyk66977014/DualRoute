@@ -4,11 +4,17 @@
 
 ## Beta 下载
 
-适合愿意反馈问题的 Beta 测试者。Android 10（API 29）及以上可安装。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
+V0.8.5-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
 
-[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.4-beta/DualRoute-v0.8.4-arm64-release.apk)
+[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.5-beta/DualRoute-v0.8.5-arm64-release.apk)
 
-[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.4-beta/DualRoute-v0.8.4-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.5-beta/DualRoute-v0.8.5-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.5-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+
+[Android 10–12 可使用上一版 V0.8.4-beta](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta)
+
+## 换机与备份
+
+在设置中导出加密配置文件，在新设备导入并重新授权 VPN。请单独保管密码。旧版规则 JSON 不含节点密码，缺失引用需要重新绑定。导入完整备份会替换当前配置，运行中的路由需重启才能生效。
 
 ## 核心特性
 - **四类六种分应用物理网络策略**：
@@ -17,16 +23,21 @@
   - `Wi-Fi 优先` / `移动数据优先`（按需 `requestNetwork(CELLULAR)` 蜂窝保活；主网断线自动回退，恢复稳态 3 秒后自动切回）
   - `禁止联网`
 - **物理网卡与代理出站彻底解耦（同一 VPN 内完成）**：
-  - 代理功能默认关闭、零额外开销；开启后可为同一应用分别配置 Wi-Fi 出站与移动数据出站（直连或指定节点/策略组），例如：`Telegram = 优先 Wi-Fi（Wi-Fi 走代理 ↔ 故障或断网回退漫游直连）`。
-  - **路由保护**：代理启用时，已绑定代理的槽位在节点不可用时按配置阻断或跨网回退；单栈首选网在线时拒绝无法承载的直连 IP 族。
+  - 每个应用可分别为 Wi-Fi 和移动数据选择直连、代理节点或策略组。保存后按提示应用配置。只加载生效规则引用的候选节点，取消最后一个绑定后释放代理实例。
+  - 单节点正常通信时不做周期测速。短时间内多次建连失败、首包超时等异常会触发同一网卡、同一节点的连通性确认。检测不能保证所有目标站点可用。
+  - 首选网络在线且代理经检测不可用时，只有允许代理故障回退的优先策略才会在等待期结束并再次确认失败后切换。等待期间可能断网。物理网络断开仍按基础策略处理。恢复时需同一网络间隔 3 秒连续两次检测成功。
+  - 设置页的检测间隔同时用于自动选择组测速和故障回退等待，默认 5 分钟。可在节点页手动测单个节点或全部节点。仅生效的自动选择组按需周期测速。
+  - Android 共享 UID 的应用共同使用网络策略。遇到已有受管规则冲突时先阻断，编辑后可统一应用。
+  - 从关闭代理且留有绑定的旧版本升级时，可恢复原绑定，或将旧规则另存为模板并继续直连。
+  - **路由保护**：已绑定代理的槽位在节点不可用时按配置阻断或跨网回退；单栈首选网在线时拒绝无法承载的直连 IP 族。
 - **主流代理协议与全格式订阅（按 `-tags with_xray` 隔离编译 Xray-core v26.3.27）**：
   - 协议：`VLESS + REALITY`、`Hysteria2`、`Shadowsocks (AEAD / SS-2022)`、`Trojan`、`VMess`、`SOCKS5`、`HTTP CONNECT`。
   - 订阅格式：原生支持 **Base64 / 明文分享链接**、**Clash / Clash Meta (Mihomo) YAML**、**sing-box JSON** 与二维码扫码导入，内置源码核验的主流客户端 User-Agent 预设与订阅编辑。
-  - 策略组：`最低延迟 (URLTest)`（多选订阅、别名正则、HTTP/HTTPS 测速网址、切换容差防抖、空闲暂停定时测速、单组一键测速）与 `故障转移 (主备)`。
+  - 策略组：`最低延迟 (URLTest)`（多选订阅、别名正则、全局检测网址、切换容差、空闲暂停定时测速）与 `故障转移 (主备)`。
 - **三通道隔离 DNS 与单栈防泄漏**：
   - Wi-Fi 直连 DNS / 漫游移动数据 DNS / 代理远程 TCP DNS（TTL 钳制 ≤ 30s）；
   - 纯 IPv4 直连物理网自动对 `AAAA` 返回空 `NOERROR`，消除异构双网下的 Happy Eyeballs 延迟与撞墙超时。
-- **零中转、零解密、本地硬件加密**：
+- **物理网络绑定与本地加密**：
   - 直连由本机 `VpnService` + `android_setsocknetwork()` 绑定物理网络。代理模式使用用户配置的节点。应用不拆解 TLS。
   - 代理凭据与订阅地址经 **Android Keystore + Google Tink (`AES256-GCM`)** 本地加密存储，`allowBackup="false"`；
   - 控制中心快捷开关磁贴（独立开启/关闭双态矢量图标）与常驻通知一键停止。
@@ -61,7 +72,7 @@ Pop-Location
 
 ### 3. 编译 APK
 ```powershell
-# 现代 64 位真机专用包（仅 arm64-v8a，约 32.7 MB）
+# 现代 64 位真机专用包（仅 arm64-v8a）
 .\scripts\build-apk.ps1 -Release -Arm64Only
 
 # 双架构通用包（arm64-v8a + x86_64，含桌面模拟器）

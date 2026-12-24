@@ -23,7 +23,7 @@
             android:id="@+id/widget_status_icon"
             android:layout_width="18dp"
             android:layout_height="18dp"
-            android:contentDescription="双网路由"
+            android:contentDescription="@string/widget_app_label"
             android:src="@drawable/ic_tile_dualroute_on"
             android:tint="@color/widget_accent" />
 
@@ -35,7 +35,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="双网路由 · 运行中"
+            android:text="@string/widget_running"
             android:textColor="@color/widget_text_primary"
             android:textSize="13sp"
             android:textStyle="bold" />
@@ -46,7 +46,7 @@
             android:layout_height="28dp"
             android:layout_marginEnd="6dp"
             android:background="@drawable/widget_row_bg"
-            android:contentDescription="刷新"
+            android:contentDescription="@string/widget_refresh"
             android:padding="5dp"
             android:src="@drawable/ic_widget_refresh" />
 
@@ -58,38 +58,41 @@
             android:gravity="center"
             android:paddingLeft="11dp"
             android:paddingRight="11dp"
-            android:text="启动"
+            android:text="@string/widget_start"
             android:textColor="@color/widget_on_accent_container"
             android:textSize="11.5sp"
             android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Row 2: Wi-Fi Exit IP + Wi-Fi Cumulative Traffic -->
-    <LinearLayout
+    <RelativeLayout
         android:id="@+id/widget_row_wifi"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginBottom="5dp"
         android:layout_weight="1"
         android:background="@drawable/widget_row_bg"
-        android:gravity="center_vertical"
         android:minHeight="34dp"
-        android:orientation="horizontal"
         android:paddingLeft="10dp"
         android:paddingRight="10dp">
 
         <ImageView
+            android:id="@+id/widget_icon_wifi"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
             android:layout_width="16dp"
             android:layout_height="16dp"
-            android:contentDescription="Wi-Fi"
+            android:contentDescription="@string/widget_wifi"
             android:src="@drawable/ic_widget_wifi" />
 
         <LinearLayout
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
+            android:layout_toEndOf="@id/widget_icon_wifi"
+            android:layout_toStartOf="@+id/widget_wifi_bytes"
+            android:layout_centerVertical="true"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:layout_marginEnd="6dp"
-            android:layout_weight="1"
             android:orientation="vertical">
 
             <TextView
@@ -98,7 +101,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="Wi-Fi · 未连接"
+                android:text="@string/widget_wifi_off"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -109,48 +112,53 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="等待探测公网 IP"
+                android:text="@string/widget_waiting_ip"
                 android:textColor="@color/widget_text_secondary"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
         <TextView
-            android:id="@+id/widget_wifi_bytes"
+            android:id="@id/widget_wifi_bytes"
+            android:layout_alignParentEnd="true"
+            android:layout_centerVertical="true"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:maxLines="1"
-            android:text="0 B"
+            android:text="@string/widget_zero_bytes"
             android:textColor="@color/widget_text_primary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
-    </LinearLayout>
+    </RelativeLayout>
 
     <!-- Row 3: Roaming / Cellular Exit IP + Highlighted Cellular Traffic -->
-    <LinearLayout
+    <RelativeLayout
         android:id="@+id/widget_row_cell"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginBottom="5dp"
         android:layout_weight="1"
         android:background="@drawable/widget_row_bg"
-        android:gravity="center_vertical"
         android:minHeight="34dp"
-        android:orientation="horizontal"
         android:paddingLeft="10dp"
         android:paddingRight="10dp">
 
         <ImageView
+            android:id="@+id/widget_icon_cell"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
             android:layout_width="16dp"
             android:layout_height="16dp"
-            android:contentDescription="漫游"
+            android:contentDescription="@string/widget_cell"
             android:src="@drawable/ic_widget_cell" />
 
         <LinearLayout
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
+            android:layout_toEndOf="@id/widget_icon_cell"
+            android:layout_toStartOf="@+id/widget_cell_bytes"
+            android:layout_centerVertical="true"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:layout_marginEnd="6dp"
-            android:layout_weight="1"
             android:orientation="vertical">
 
             <TextView
@@ -159,7 +167,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="移动数据 · 未连接"
+                android:text="@string/widget_cell_off"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -170,13 +178,15 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="等待探测公网 IP"
+                android:text="@string/widget_waiting_ip"
                 android:textColor="@color/widget_text_secondary"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
         <TextView
-            android:id="@+id/widget_cell_bytes"
+            android:id="@id/widget_cell_bytes"
+            android:layout_alignParentEnd="true"
+            android:layout_centerVertical="true"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:background="@drawable/widget_pill_roaming"
@@ -185,53 +195,58 @@
             android:paddingTop="2dp"
             android:paddingRight="7dp"
             android:paddingBottom="2dp"
-            android:text="0 B"
+            android:text="@string/widget_zero_bytes"
             android:textColor="@color/widget_on_roaming_container"
             android:textSize="11.5sp"
             android:textStyle="bold" />
-    </LinearLayout>
+    </RelativeLayout>
 
     <!-- Row 4: Proxy Primary Node + Live Latency -->
-    <LinearLayout
+    <RelativeLayout
         android:id="@+id/widget_row_proxy"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
         android:background="@drawable/widget_row_bg"
-        android:gravity="center_vertical"
         android:minHeight="32dp"
-        android:orientation="horizontal"
         android:paddingLeft="10dp"
         android:paddingRight="10dp">
 
         <ImageView
+            android:id="@+id/widget_icon_proxy"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
             android:layout_width="16dp"
             android:layout_height="16dp"
-            android:contentDescription="代理"
+            android:contentDescription="@string/widget_proxy"
             android:src="@drawable/ic_widget_proxy" />
 
         <TextView
             android:id="@+id/widget_proxy_node"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
+            android:layout_toEndOf="@id/widget_icon_proxy"
+            android:layout_toStartOf="@+id/widget_proxy_latency"
+            android:layout_centerVertical="true"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:layout_marginEnd="6dp"
-            android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="代理出站 · 未启用"
+            android:text="@string/widget_proxy_off"
             android:textColor="@color/widget_text_primary"
             android:textSize="11.5sp" />
 
         <TextView
-            android:id="@+id/widget_proxy_latency"
+            android:id="@id/widget_proxy_latency"
+            android:layout_alignParentEnd="true"
+            android:layout_centerVertical="true"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:maxLines="1"
-            android:text="关闭"
+            android:text="@string/widget_off"
             android:textColor="@color/widget_text_secondary"
             android:textSize="11sp"
             android:textStyle="bold" />
-    </LinearLayout>
+    </RelativeLayout>
 
 </LinearLayout>

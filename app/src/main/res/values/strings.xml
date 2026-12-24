@@ -2,4 +2,17 @@
 <resources>
     <string name="widget_name">双网路由状态</string>
     <string name="widget_description">展示 Wi-Fi / 漫游双出口 IP、流量统计与代理节点状态，支持一键启停与自定义显示行（亮屏低频刷新、熄屏零唤醒）。</string>
+    <string name="widget_app_label">双网路由</string>
+    <string name="widget_running">双网路由 · 运行中</string>
+    <string name="widget_refresh">刷新</string>
+    <string name="widget_start">启动</string>
+    <string name="widget_wifi">Wi-Fi</string>
+    <string name="widget_wifi_off">Wi-Fi · 未连接</string>
+    <string name="widget_waiting_ip">等待探测公网 IP</string>
+    <string name="widget_zero_bytes">0 B</string>
+    <string name="widget_cell">漫游</string>
+    <string name="widget_cell_off">移动数据 · 未连接</string>
+    <string name="widget_proxy">代理</string>
+    <string name="widget_proxy_off">代理出站 · 未启用</string>
+    <string name="widget_off">关闭</string>
 </resources>

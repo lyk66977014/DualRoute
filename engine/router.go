@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,8 +88,13 @@ type ProxyNodeConfig struct {
 
 // OutboundRef holds a slot's egress mode and ordered primary+backup proxy node IDs.
 type OutboundRef struct {
-	Type    string   `json:"type,omitempty"`    // "DIRECT" | "PROXY"
-	NodeIDs []string `json:"nodeIds,omitempty"` // ordered primary + backup node IDs
+	AutoGroup bool `json:"autoGroup,omitempty"`
+	demand    *groupDemand
+	Binding   string `json:"binding,omitempty"`
+	activity  *atomic.Int64
+	boundAt   time.Time
+	Type      string   `json:"type,omitempty"`    // "DIRECT" | "PROXY"
+	NodeIDs   []string `json:"nodeIds,omitempty"` // ordered primary + backup node IDs
 }
 
 // AppPolicyRule holds a UID's base physical policy plus independent per-network outbound bindings.
@@ -108,45 +114,58 @@ func (rule AppPolicyRule) AllowProxyFallback() bool {
 
 // PoliciesEnvelope is the structured policy + proxy payload passed from Kotlin to Go.
 type PoliciesEnvelope struct {
-	LanBypass           bool                     `json:"lanBypass"`
-	ProxyFeatureEnabled bool                     `json:"proxyFeatureEnabled"`
-	ProxyDns            []string                 `json:"proxyDns,omitempty"`
-	ProbeURL            string                   `json:"probeUrl,omitempty"`
-	ProxyNodes          []ProxyNodeConfig        `json:"proxyNodes,omitempty"`
-	Rules               map[string]AppPolicyRule `json:"rules"`
+	FallbackWaitSec         int                      `json:"fallbackWaitSec"`
+	ProbeEpoch              int64                    `json:"probeEpoch"`
+	LanBypass               bool                     `json:"lanBypass"`
+	ResetFallbackOnRecovery *bool                    `json:"resetFallbackOnRecovery,omitempty"`
+	ProxyFeatureEnabled     bool                     `json:"proxyFeatureEnabled"`
+	ProxyDns                []string                 `json:"proxyDns,omitempty"`
+	ProbeURL                string                   `json:"probeUrl,omitempty"`
+	ProxyNodes              []ProxyNodeConfig        `json:"proxyNodes,omitempty"`
+	Rules                   map[string]AppPolicyRule `json:"rules"`
 }
 
 type RouteDecision struct {
-	Allow       bool
-	Kind        NetKind
-	Handle      uint64
-	PhysNet     PhysicalNet
-	OutboundID  string
-	OutboundGen uint64
-	RuleGen     uint64
-	NodeID      string
-	PathKey     string
-	DnsMode     string
-	DnsServer   string
-	IsLanBypass bool
-	Reason      string
+	fallbackDemand *groupDemand
+	activity       *atomic.Int64
+	revoked        *atomic.Bool
+	Allow          bool
+	Kind           NetKind
+	Handle         uint64
+	PhysNet        PhysicalNet
+	OutboundID     string
+	OutboundGen    uint64
+	RuleGen        uint64
+	NodeID         string
+	PathKey        string
+	DnsMode        string
+	DnsServer      string
+	IsLanBypass    bool
+	IsV6           bool
+	VirtualDNS     bool
+	Reason         string
 }
 
 type TrackedConn struct {
-	ID         uint64
-	StackID    uint64
-	UID        int
-	RuleGen    uint64
-	Handle     uint64
-	Kind       NetKind
-	Policy     int
-	OutboundID string
-	NodeID     string
-	PathKey    string
-	Closer     io.Closer
+	IsLanBypass bool
+	ID          uint64
+	StackID     uint64
+	UID         int
+	RuleGen     uint64
+	Handle      uint64
+	Kind        NetKind
+	Policy      int
+	OutboundID  string
+	NodeID      string
+	PathKey     string
+	IsV6        bool
+	VirtualDNS  bool
+	Closer      io.Closer
 }
 
 type inFlightDial struct {
+	StackID uint64
+	route   routeKey
 	ID      uint64
 	UID     int
 	RuleGen uint64
@@ -171,41 +190,52 @@ type UidTrafficStats struct {
 }
 
 type EngineStats struct {
-	Running       bool                           `json:"running"`
-	ActiveTcp     int64                          `json:"activeTcp"`
-	ActiveUdp     int64                          `json:"activeUdp"`
-	WifiBytes     int64                          `json:"wifiBytes"`
-	CellularBytes int64                          `json:"cellularBytes"`
-	BlockedFlows  int64                          `json:"blockedFlows"`
-	UidUnresolved int64                          `json:"uidUnresolved"`
-	DnsWifiCount  int64                          `json:"dnsWifiCount"`
-	DnsCellCount  int64                          `json:"dnsCellCount"`
-	UidStats      map[string]UidTrafficStats     `json:"uidStats"`
-	NodeHealth    map[string]ProxyHealthSnapshot `json:"nodeHealth"`
-	RecentEvents  []RouteEvent                   `json:"recentEvents"`
+	GroupActivity      map[string]int64               `json:"groupActivity,omitempty"`
+	ProxyOutboundCount int                            `json:"proxyOutboundCount"`
+	ActiveProbes       int64                          `json:"activeProbes"`
+	Running            bool                           `json:"running"`
+	ActiveTcp          int64                          `json:"activeTcp"`
+	ActiveUdp          int64                          `json:"activeUdp"`
+	WifiBytes          int64                          `json:"wifiBytes"`
+	CellularBytes      int64                          `json:"cellularBytes"`
+	BlockedFlows       int64                          `json:"blockedFlows"`
+	UidUnresolved      int64                          `json:"uidUnresolved"`
+	DnsWifiCount       int64                          `json:"dnsWifiCount"`
+	DnsCellCount       int64                          `json:"dnsCellCount"`
+	UidStats           map[string]UidTrafficStats     `json:"uidStats"`
+	NodeHealth         map[string]ProxyHealthSnapshot `json:"nodeHealth"`
+	RecentEvents       []RouteEvent                   `json:"recentEvents"`
 }
 
 type Router struct {
-	mu                  sync.RWMutex
-	nets                NetworkState
-	rules               map[int]AppPolicyRule
-	lanBypass           bool
-	proxyFeatureEnabled bool
-	proxyDns            []string
-	outbounds           map[string]Outbound
-	outboundGens        map[string]uint64
-	nextOutboundGen     uint64
-	uidRuleGens         map[int]uint64
-	nodeConfigs         map[string]ProxyNodeConfig
+	recheckFactory       func(NetKind, PhysicalNet) PhysicalDialer
+	groupActivity        map[string]*atomic.Int64
+	activeProbes         atomic.Int64
+	probeEpoch           int64
+	probeCancel          context.CancelFunc
+	mu                   sync.RWMutex
+	nets                 NetworkState
+	rules                map[int]AppPolicyRule
+	lanBypass            bool
+	disableRecoveryReset bool
+	proxyFeatureEnabled  bool
+	proxyDns             []string
+	outbounds            map[string]Outbound
+	outboundGens         map[string]uint64
+	nextOutboundGen      uint64
+	uidRuleGens          map[int]uint64
+	nodeConfigs          map[string]ProxyNodeConfig
 
 	health *PathHealthMonitor
 
-	connMu        sync.Mutex
-	nextConnID    uint64
-	conns         map[uint64]*TrackedConn
-	nextDialID    uint64
-	inFlightDials map[uint64]*inFlightDial
-	connUidGens   map[int]uint64
+	tickets        map[routeKey]*atomic.Bool
+	connMu         sync.Mutex
+	nextConnID     uint64
+	conns          map[uint64]*TrackedConn
+	nextDialID     uint64
+	inFlightDials  map[uint64]*inFlightDial
+	connUidGens    map[int]uint64
+	retiredThrough uint64 // monotonically increasing TUN IDs, protected by connMu
 
 	uidStatsMu sync.Mutex
 	uidStats   map[int]*UidTrafficStats
@@ -233,19 +263,26 @@ func NewRouter() *Router {
 		nodeConfigs:   make(map[string]ProxyNodeConfig),
 		conns:         make(map[uint64]*TrackedConn),
 		inFlightDials: make(map[uint64]*inFlightDial),
-		connUidGens:   make(map[int]uint64),
-		uidStats:      make(map[int]*UidTrafficStats),
-		events:        make([]RouteEvent, 0, 80),
+		connUidGens:   make(map[int]uint64), tickets: make(map[routeKey]*atomic.Bool),
+		uidStats: make(map[int]*UidTrafficStats),
+		events:   make([]RouteEvent, 0, 80),
 	}
-	r.health = NewPathHealthMonitor(
-		func(kind NetKind, nodeID string) {
-			pathKey := string(kind) + ":node:" + nodeID
-			r.ResetByPath(pathKey)
-		},
-		func(kind NetKind, nodeID string) {
-			r.ResetConnectionsForNodeRecovery(kind, nodeID)
-		},
-	)
+	r.health = NewPathHealthMonitor(nil, nil)
+	r.health.notify = func(k PathHealthKey, e *healthEntry, healthy bool) {
+		if healthy {
+			r.reconcileRoutes(k.Kind, k.NodeID, false, k, e)
+			return
+		}
+		r.mu.Lock()
+		if !r.currentHealthLocked(k, e, false) {
+			r.mu.Unlock()
+			return
+		}
+		retired := r.retireLocked(func(key routeKey) bool { return key.path == k.PathKey() })
+		r.mu.Unlock()
+		retired.finish()
+		r.reconcileRoutes(k.Kind, "", true, k, e)
+	}
 	return r
 }
 
@@ -308,7 +345,7 @@ func (r *Router) ResolveFlowOutbound(
 		r.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", failReason)
 		return nil, false
 	}
-	if !r.IsFlowCurrent(uid, dec.RuleGen) {
+	if !r.decisionCurrent(uid, dec) {
 		r.blockedFlows.Add(1)
 		r.recordUidBlocked(uid)
 		r.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_stale")
@@ -327,14 +364,17 @@ func (r *Router) IsFlowCurrent(uid int, ruleGen uint64) bool {
 
 // BeginFlowDial atomically verifies [dec.RuleGen] for [uid] and registers a cancellable dial
 // context so any concurrent rule update or UID reset immediately cancels the in-flight dial.
-func (r *Router) BeginFlowDial(
+func (r *Router) BeginFlowDial(parent context.Context, uid, policy int, dec RouteDecision, protoLabel, targetAddr string) (context.Context, uint64, bool) {
+	return r.beginStackDial(0, parent, uid, policy, dec, protoLabel, targetAddr)
+}
+func (r *Router) beginStackDial(stackID uint64,
 	parent context.Context,
 	uid, policy int,
 	dec RouteDecision,
 	protoLabel, targetAddr string,
 ) (context.Context, uint64, bool) {
 	r.connMu.Lock()
-	if dec.RuleGen != r.connUidGens[uid] {
+	if parent.Err() != nil || (stackID != 0 && stackID <= r.retiredThrough) || dec.expired() || dec.RuleGen != r.connUidGens[uid] {
 		r.connMu.Unlock()
 		r.blockedFlows.Add(1)
 		r.recordUidBlocked(uid)
@@ -344,7 +384,7 @@ func (r *Router) BeginFlowDial(
 	dialCtx, cancel := context.WithCancel(parent)
 	r.nextDialID++
 	id := r.nextDialID
-	r.inFlightDials[id] = &inFlightDial{
+	r.inFlightDials[id] = &inFlightDial{StackID: stackID, route: dec.key(uid),
 		ID:      id,
 		UID:     uid,
 		RuleGen: dec.RuleGen,
@@ -369,7 +409,7 @@ func (r *Router) EndFlowDial(dialID uint64) {
 }
 
 func appPolicyRuleEqual(a, b AppPolicyRule) bool {
-	if a.Policy != b.Policy || a.AllowProxyFallback() != b.AllowProxyFallback() {
+	if a.WifiOutbound.Binding != b.WifiOutbound.Binding || a.CellularOutbound.Binding != b.CellularOutbound.Binding || a.Policy != b.Policy || a.AllowProxyFallback() != b.AllowProxyFallback() {
 		return false
 	}
 	if a.WifiOutbound.Type != b.WifiOutbound.Type || a.CellularOutbound.Type != b.CellularOutbound.Type {
@@ -448,7 +488,27 @@ func (r *Router) PhysicalNetForKind(kind NetKind) (PhysicalNet, bool) {
 	}
 }
 
+// Reject unknown security options before an outbound can open a socket.
+func validProxySecurity(cfg ProxyNodeConfig) bool {
+	sec := strings.ToLower(strings.TrimSpace(cfg.Security))
+	switch strings.ToLower(cfg.Protocol) {
+	case "https":
+		return sec == "" || sec == "tls"
+	case "http":
+		return sec == "" || sec == "none" || sec == "tls"
+	case "socks5":
+		return sec == "" || sec == "none"
+	case "hysteria2", "hy2":
+		return sec == "" || sec == "tls" || sec == "none" // always TLS internally
+	default:
+		return sec == "" || sec == "none" || sec == "tls" || sec == "reality"
+	}
+}
+
 func buildOutboundFromConfig(cfg ProxyNodeConfig) Outbound {
+	if !validProxySecurity(cfg) {
+		return nil
+	}
 	switch strings.ToLower(cfg.Protocol) {
 	case "socks5":
 		return NewSocks5Outbound(cfg)
@@ -463,8 +523,43 @@ func buildOutboundFromConfig(cfg ProxyNodeConfig) Outbound {
 
 func (r *Router) UpdateNetworks(ns NetworkState) {
 	r.mu.Lock()
+	if linkChanged(r.nets.Wifi, ns.Wifi) || linkChanged(r.nets.Cellular, ns.Cellular) {
+		if r.probeCancel != nil {
+			r.probeCancel()
+		}
+		r.resetNetworksLocked(r.nets, ns)
+	}
+	old := r.nets
 	r.nets = ns
+	var retired retirements
+	var releases []func()
+	if lostCapability(old.Wifi, ns.Wifi) || lostCapability(old.Cellular, ns.Cellular) || lostCapability(old.Other, ns.Other) {
+		retired = r.retireLocked(func(k routeKey) bool {
+			switch k.kind {
+			case KindWifi:
+				return invalidPath(k, r.nodeConfigs[k.node].Host, old.Wifi, ns.Wifi)
+			case KindCellular:
+				return invalidPath(k, r.nodeConfigs[k.node].Host, old.Cellular, ns.Cellular)
+			case KindOther:
+				return invalidPath(k, r.nodeConfigs[k.node].Host, old.Other, ns.Other)
+			}
+			return false
+		})
+		releases = r.updateInstancesLocked()
+	}
 	r.mu.Unlock()
+	retired.finish()
+	for _, release := range releases {
+		release()
+	}
+	// Enforce hard limits immediately. Voluntary return to an available
+	// preferred network still waits for the Android stabilization callback.
+	if linkChanged(old.Wifi, ns.Wifi) && physHasAnyIP(ns.Wifi) {
+		r.resetDisallowedFallback(KindWifi)
+	}
+	if linkChanged(old.Cellular, ns.Cellular) && physHasAnyIP(ns.Cellular) {
+		r.resetDisallowedFallback(KindCellular)
+	}
 	logInfo(fmt.Sprintf("Networks updated: wifi=%d(v4=%v,v6=%v,dns=%v) cell=%d(v4=%v,v6=%v,dns=%v) other=%d",
 		ns.Wifi.Handle, ns.Wifi.HasV4, ns.Wifi.HasV6, ns.Wifi.Dns,
 		ns.Cellular.Handle, ns.Cellular.HasV4, ns.Cellular.HasV6, ns.Cellular.Dns,
@@ -582,18 +677,24 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 			}
 		}
 
+		r.bindSlotsLocked(parsed, oldRules, changedNodes)
+		sameEpoch := env.ProbeEpoch != 0 && env.ProbeEpoch == r.probeEpoch
+		r.setProbeEpochLocked(env.ProbeEpoch)
 		r.rules = parsed
 		r.lanBypass = env.LanBypass
+		r.disableRecoveryReset = env.ResetFallbackOnRecovery != nil && !*env.ResetFallbackOnRecovery
 		r.proxyFeatureEnabled = env.ProxyFeatureEnabled
 		r.proxyDns = append([]string(nil), env.ProxyDns...)
 		r.outbounds = newOutbounds
 		r.outboundGens = newOutboundGens
 		r.nodeConfigs = newNodeCfgs
+		releases := r.updateInstancesLocked()
 
 		var dialsToCancel []context.CancelFunc
 		var connsToClose []io.Closer
 		if len(changedUIDs) > 0 {
 			r.connMu.Lock()
+			r.clearTicketsLocked(changedUIDs)
 			for uid := range changedUIDs {
 				r.uidRuleGens[uid]++
 				newGen := r.uidRuleGens[uid]
@@ -613,8 +714,21 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 			}
 			r.connMu.Unlock()
 		}
-		r.mu.Unlock()
+		r.health.mu.Lock()
+		r.health.fallbackWait = time.Duration(max(0, min(86400, env.FallbackWaitSec))) * time.Second
+		r.health.mu.Unlock()
 		SetProbeURL(env.ProbeURL)
+		if !env.ProxyFeatureEnabled {
+			r.health.StopAll()
+		} else {
+			paths := boundPaths(parsed)
+			r.health.pruneBindings(paths, activeNodeIDs, prevCfgs, newNodeCfgs, sameEpoch)
+			r.health.mu.Lock()
+			r.markMissingFamiliesLocked(r.nets, paths)
+			r.health.configureGroupsLocked(parsed)
+			r.health.mu.Unlock()
+		}
+		r.mu.Unlock()
 
 		for _, cancelFn := range dialsToCancel {
 			cancelFn()
@@ -623,6 +737,9 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 			_ = c.Close()
 		}
 
+		for _, release := range releases {
+			release()
+		}
 		keptInstances := make(map[Outbound]bool, len(newOutbounds))
 		for _, ob := range newOutbounds {
 			if ob != nil {
@@ -637,10 +754,14 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 			}
 		}
 
-		if !env.ProxyFeatureEnabled {
-			r.health.StopAll()
-		} else {
-			r.health.Prune(activeNodeIDs)
+		if env.ProxyFeatureEnabled {
+			paths := boundPaths(parsed)
+
+			for _, ob := range newOutbounds {
+				if owned, ok := ob.(interface{ releaseUnusedPaths(map[PathHealthKey]bool) }); ok {
+					owned.releaseUnusedPaths(paths)
+				}
+			}
 		}
 
 		logInfo(fmt.Sprintf("Policies updated (v6.1): %d UIDs, lanBypass=%v, proxyEnabled=%v, nodes=%d (reused=%d, closed=%d)",
@@ -677,6 +798,9 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 		}
 	}
 	r.rules = parsed
+	r.disableRecoveryReset = false
+	r.setProbeEpochLocked(0)
+	r.groupActivity = nil
 	r.proxyFeatureEnabled = false
 	r.outbounds = map[string]Outbound{OutboundIDDirect: defaultDirectOutbound}
 	r.outboundGens = make(map[string]uint64)
@@ -685,6 +809,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 	var connsToClose []io.Closer
 	if len(changedUIDs) > 0 {
 		r.connMu.Lock()
+		r.clearTicketsLocked(changedUIDs)
 		for uid := range changedUIDs {
 			r.uidRuleGens[uid]++
 			r.connUidGens[uid] = r.uidRuleGens[uid]
@@ -834,7 +959,7 @@ func (r *Router) evalSlot(
 	// Preserve explicit PROXY intent even when NodeIDs is empty (e.g., last node deleted,
 	// empty subscription group, or restored rules before nodes are imported).
 	// Never silently downgrade a PROXY slot to DIRECT on the same physical network.
-	useProxy := proxyEnabled && outRef.Type == OutboundTypeProxy
+	useProxy := outRef.Type == OutboundTypeProxy
 	if !useProxy {
 		if (anyFamily && physHasAnyIP(phys)) || supportsFamily(phys, isV6) {
 			return slotEval{
@@ -851,9 +976,15 @@ func (r *Router) evalSlot(
 	if !physHasAnyIP(phys) {
 		return slotEval{ok: false, physUp: false}
 	}
+	if !proxyEnabled {
+		return slotEval{proxyFailed: true, physUp: true}
+	}
+	if directReason != "" && outRef.demand != nil {
+		r.health.noteDemand(outRef.demand)
+	}
 	for _, nodeID := range outRef.NodeIDs {
 		obID := "node:" + nodeID
-		if outbounds[obID] == nil {
+		if outbounds[obID] == nil || !proxyReachable(r.nodeConfigs[nodeID].Host, phys) {
 			continue
 		}
 		if r.health.IsHealthy(kind, nodeID) {
@@ -889,10 +1020,10 @@ func (r *Router) DecideForTarget(uid int, dstIP net.IP, isV6 bool) (int, RouteDe
 
 // DecideForFlow evaluates the 6 base physical policies composed with optional per-network proxy outbounds.
 // Hard invariants:
-// 1. A PROXY-bound slot NEVER silently downgrades to DIRECT on the same physical network.
-// 2. When a preferred physical network IS UP (single-stack IPv4 or IPv6), an unsupported IP family
-//    NEVER leaks/falls back to the secondary physical network (e.g., IPv6 on IPv4-only roaming SIM
-//    must NEVER fall back to domestic dual-stack Wi-Fi).
+//  1. A PROXY-bound slot NEVER silently downgrades to DIRECT on the same physical network.
+//  2. When a preferred physical network IS UP (single-stack IPv4 or IPv6), an unsupported IP family
+//     NEVER leaks/falls back to the secondary physical network (e.g., IPv6 on IPv4-only roaming SIM
+//     must NEVER fall back to domestic dual-stack Wi-Fi).
 func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (int, RouteDecision) {
 	if uid <= 0 {
 		r.uidUnresolved.Add(1)
@@ -909,7 +1040,7 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 	proxyDns := r.proxyDns
 	outbounds := r.outbounds
 	outboundGens := r.outboundGens
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
 
 	if !found {
 		r.blockedFlows.Add(1)
@@ -919,6 +1050,30 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 
 	policy, dec := r.decideForFlowWithSnapshot(uid, rule, ns, lanBypass, proxyEnabled, proxyDns, outbounds, outboundGens, dstIP, dstPort, isV6)
 	dec.RuleGen = ruleGen
+	dec.IsV6 = isV6
+	dec.VirtualDNS = isVirtualTunDns(dstIP, dstPort)
+	if dec.Allow {
+		r.issueTicket(uid, &dec)
+		if !dec.IsLanBypass {
+			if policy == PolicyWifiFirst && dec.Kind != KindWifi {
+				dec.fallbackDemand = rule.WifiOutbound.demand
+			}
+			if policy == PolicyCellularFirst && dec.Kind != KindCellular {
+				dec.fallbackDemand = rule.CellularOutbound.demand
+			}
+		}
+		if dec.NodeID != "" {
+			switch dec.Kind {
+			case KindWifi:
+				dec.activity = rule.WifiOutbound.activity
+			case KindCellular:
+				dec.activity = rule.CellularOutbound.activity
+			}
+			if dec.activity != nil {
+				dec.activity.Add(1)
+			}
+		}
+	}
 	return policy, dec
 }
 
@@ -1001,6 +1156,11 @@ func (r *Router) decideForFlowWithSnapshot(
 			r.recordUidBlocked(uid)
 			return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: "wifi_proxy_failed_no_fallback"}
 		}
+		if w.proxyFailed && w.physUp && r.waiting(KindWifi, rule.WifiOutbound, outbounds) {
+			r.blockedFlows.Add(1)
+			r.recordUidBlocked(uid)
+			return policy, RouteDecision{Kind: KindNone, Reason: "proxy_fallback_wait"}
+		}
 		fbDirectReason := "wifi_first_fallback_cell"
 		fbProxyReason := "wifi_first_fallback_cell_proxy"
 		if w.proxyFailed {
@@ -1012,7 +1172,7 @@ func (r *Router) decideForFlowWithSnapshot(
 			r.recordUidExit(uid, c.decision.exitLabel())
 			return policy, c.decision
 		}
-		if otherFamilyOK && !w.proxyFailed {
+		if otherFamilyOK && !w.proxyFailed && !c.proxyFailed {
 			r.recordUidExit(uid, string(KindOther))
 			return policy, allowDirectDecision(KindOther, ns.Other, isV6, "wifi_first_fallback_other", false)
 		}
@@ -1038,6 +1198,11 @@ func (r *Router) decideForFlowWithSnapshot(
 			r.recordUidBlocked(uid)
 			return policy, RouteDecision{Allow: false, Kind: KindNone, Reason: "cell_proxy_failed_no_fallback"}
 		}
+		if c.proxyFailed && c.physUp && r.waiting(KindCellular, rule.CellularOutbound, outbounds) {
+			r.blockedFlows.Add(1)
+			r.recordUidBlocked(uid)
+			return policy, RouteDecision{Kind: KindNone, Reason: "proxy_fallback_wait"}
+		}
 		fbDirectReason := "cell_first_fallback_wifi"
 		fbProxyReason := "cell_first_fallback_wifi_proxy"
 		if c.proxyFailed {
@@ -1049,7 +1214,7 @@ func (r *Router) decideForFlowWithSnapshot(
 			r.recordUidExit(uid, w.decision.exitLabel())
 			return policy, w.decision
 		}
-		if otherFamilyOK && !c.proxyFailed {
+		if otherFamilyOK && !c.proxyFailed && !w.proxyFailed {
 			r.recordUidExit(uid, string(KindOther))
 			return policy, allowDirectDecision(KindOther, ns.Other, isV6, "cell_first_fallback_other", false)
 		}
@@ -1085,9 +1250,16 @@ func (r *Router) TrackConn(uid int, dec RouteDecision, policy int, closer io.Clo
 
 func (r *Router) TrackConnForStack(stackID uint64, uid int, dec RouteDecision, policy int, closer io.Closer) uint64 {
 	r.connMu.Lock()
+	if stackID != 0 && stackID <= r.retiredThrough {
+		r.connMu.Unlock()
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return 0
+	}
 	r.nextConnID++
 	id := r.nextConnID
-	r.conns[id] = &TrackedConn{
+	r.conns[id] = &TrackedConn{IsLanBypass: dec.IsLanBypass,
 		ID:         id,
 		StackID:    stackID,
 		UID:        uid,
@@ -1098,6 +1270,8 @@ func (r *Router) TrackConnForStack(stackID uint64, uid int, dec RouteDecision, p
 		OutboundID: dec.OutboundID,
 		NodeID:     dec.NodeID,
 		PathKey:    dec.PathKey,
+		IsV6:       dec.IsV6,
+		VirtualDNS: dec.VirtualDNS,
 		Closer:     closer,
 	}
 	r.connMu.Unlock()
@@ -1116,7 +1290,7 @@ func (r *Router) TrackConnIfCurrent(
 	closer io.Closer,
 ) (uint64, bool) {
 	r.connMu.Lock()
-	if dec.RuleGen != r.connUidGens[uid] {
+	if (stackID != 0 && stackID <= r.retiredThrough) || dec.expired() || dec.RuleGen != r.connUidGens[uid] {
 		r.connMu.Unlock()
 		if closer != nil {
 			_ = closer.Close()
@@ -1128,7 +1302,7 @@ func (r *Router) TrackConnIfCurrent(
 	}
 	r.nextConnID++
 	id := r.nextConnID
-	r.conns[id] = &TrackedConn{
+	r.conns[id] = &TrackedConn{IsLanBypass: dec.IsLanBypass,
 		ID:         id,
 		StackID:    stackID,
 		UID:        uid,
@@ -1139,6 +1313,8 @@ func (r *Router) TrackConnIfCurrent(
 		OutboundID: dec.OutboundID,
 		NodeID:     dec.NodeID,
 		PathKey:    dec.PathKey,
+		IsV6:       dec.IsV6,
+		VirtualDNS: dec.VirtualDNS,
 		Closer:     closer,
 	}
 	r.connMu.Unlock()
@@ -1153,7 +1329,15 @@ func (r *Router) CloseConnsForStack(stackID uint64) int {
 		return 0
 	}
 	var toClose []io.Closer
+	var cancels []context.CancelFunc
 	r.connMu.Lock()
+	r.retiredThrough = max(r.retiredThrough, stackID)
+	for id, d := range r.inFlightDials {
+		if d.StackID == stackID {
+			cancels = append(cancels, d.Cancel)
+			delete(r.inFlightDials, id)
+		}
+	}
 	for id, tc := range r.conns {
 		if tc.StackID == stackID {
 			toClose = append(toClose, tc.Closer)
@@ -1161,6 +1345,9 @@ func (r *Router) CloseConnsForStack(stackID uint64) int {
 		}
 	}
 	r.connMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, c := range toClose {
 		_ = c.Close()
 	}
@@ -1192,150 +1379,101 @@ func (r *Router) ResetByNetwork(oldHandle uint64) int {
 	if oldHandle == 0 {
 		return 0
 	}
-	var toClose []io.Closer
-	r.connMu.Lock()
-	for id, tc := range r.conns {
-		if tc.Handle == oldHandle {
-			toClose = append(toClose, tc.Closer)
-			delete(r.conns, id)
-		}
-	}
-	r.connMu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
-	}
-	if len(toClose) > 0 {
-		logInfo(fmt.Sprintf("Reset %d connections bound to handle=%d", len(toClose), oldHandle))
-	}
-	return len(toClose)
+	r.mu.Lock()
+	retired := r.retireLocked(func(k routeKey) bool { return k.handle == oldHandle })
+	r.mu.Unlock()
+	return retired.finish()
 }
 
 func (r *Router) ResetByPath(pathKey string) int {
 	if pathKey == "" {
 		return 0
 	}
-	var toClose []io.Closer
-	r.connMu.Lock()
-	for id, tc := range r.conns {
-		if tc.PathKey == pathKey {
-			toClose = append(toClose, tc.Closer)
-			delete(r.conns, id)
-		}
-	}
-	r.connMu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
-	}
-	if len(toClose) > 0 {
-		logInfo(fmt.Sprintf("Reset %d connections bound to path=%s", len(toClose), pathKey))
-	}
-	return len(toClose)
+	r.mu.Lock()
+	retired := r.retireLocked(func(k routeKey) bool { return k.path == pathKey })
+	r.mu.Unlock()
+	return retired.finish()
 }
 
-// ResetFallbackForRecoveredKind resets active connections currently sitting on a non-preferred fallback network.
-func (r *Router) ResetFallbackForRecoveredKind(recoveredKind NetKind) int {
-	targetPolicy := -1
-	switch recoveredKind {
-	case KindWifi:
-		targetPolicy = PolicyWifiFirst
-	case KindCellular:
-		targetPolicy = PolicyCellularFirst
-	default:
+func (r *Router) ResetFallbackForRecoveredKind(kind NetKind) int {
+	return r.resetRecoveredConnections(kind, "")
+}
+
+// ResetConnectionsForNodeRecovery also handles lower-priority nodes on the same physical network.
+func (r *Router) ResetConnectionsForNodeRecovery(kind NetKind, nodeID string) int {
+	if nodeID == "" {
 		return 0
 	}
-	var toClose []io.Closer
-	r.connMu.Lock()
-	for id, tc := range r.conns {
-		if tc.Policy == targetPolicy && tc.Kind != recoveredKind {
-			toClose = append(toClose, tc.Closer)
-			delete(r.conns, id)
-		}
-	}
-	r.connMu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
-	}
-	if len(toClose) > 0 {
-		logInfo(fmt.Sprintf("Migrated %d fallback connections back to recovered %s", len(toClose), recoveredKind))
-	}
-	return len(toClose)
+	return r.resetRecoveredConnections(kind, nodeID)
 }
 
-// ResetConnectionsForNodeRecovery resets fallback connections (either on another physical network
-// or on a lower-priority backup node) for UIDs whose rule prefers (kind, recoveredNodeID).
-// Active connections already on a higher-priority node (smaller index in NodeIDs) are NEVER reset.
-func (r *Router) ResetConnectionsForNodeRecovery(kind NetKind, recoveredNodeID string) int {
-	targetPath := string(kind) + ":node:" + recoveredNodeID
-	type uidRecoveryTarget struct {
-		recoveredIdx int
-		nodeOrder    []string
+func (r *Router) resetDisallowedFallback(kind NetKind) int {
+	return r.reconcileRoutes(kind, "", true, PathHealthKey{}, nil)
+}
+func (r *Router) resetRecoveredConnections(kind NetKind, nodeID string) int {
+	return r.reconcileRoutes(kind, nodeID, false, PathHealthKey{}, nil)
+}
+func (r *Router) currentHealthLocked(k PathHealthKey, e *healthEntry, healthy bool) bool {
+	r.health.mu.Lock()
+	defer r.health.mu.Unlock()
+	return r.health.entries[k] == e && ((healthy && e.state == HealthHealthy) || (!healthy && e.state == HealthUnhealthy))
+}
+
+func (r *Router) reconcileRoutes(kind NetKind, nodeID string, onlyIllegal bool, key PathHealthKey, expected *healthEntry) int {
+	r.mu.Lock()
+	if expected != nil && !r.currentHealthLocked(key, expected, !onlyIllegal) {
+		r.mu.Unlock()
+		return 0
 	}
-	r.mu.RLock()
-	affected := make(map[int]uidRecoveryTarget)
-	for uid, rule := range r.rules {
-		var ref OutboundRef
-		if kind == KindWifi && (rule.Policy == PolicyWifiFirst || rule.Policy == PolicyWifiOnly) {
-			ref = rule.WifiOutbound
-		} else if kind == KindCellular && (rule.Policy == PolicyCellularFirst || rule.Policy == PolicyCellularOnly) {
+	if nodeID != "" && (r.disableRecoveryReset || !r.proxyFeatureEnabled) {
+		r.mu.Unlock()
+		return 0
+	}
+	var phys PhysicalNet
+	var priorityPolicy, onlyPolicy int
+	switch kind {
+	case KindWifi:
+		phys, priorityPolicy, onlyPolicy = r.nets.Wifi, PolicyWifiFirst, PolicyWifiOnly
+	case KindCellular:
+		phys, priorityPolicy, onlyPolicy = r.nets.Cellular, PolicyCellularFirst, PolicyCellularOnly
+	default:
+		r.mu.Unlock()
+		return 0
+	}
+	if !physHasAnyIP(phys) || (nodeID != "" && (r.outbounds["node:"+nodeID] == nil || !r.health.IsHealthy(kind, nodeID))) {
+		r.mu.Unlock()
+		return 0
+	}
+
+	retired := r.retireLocked(func(k routeKey) bool {
+		rule, ok := r.rules[k.uid]
+		if !ok || k.gen != r.uidRuleGens[k.uid] || k.lan || (rule.Policy != priorityPolicy && (nodeID == "" || rule.Policy != onlyPolicy)) {
+			return false
+		}
+		ref := rule.WifiOutbound
+		if kind == KindCellular {
 			ref = rule.CellularOutbound
 		}
-		if ref.Type == OutboundTypeProxy {
-			for idx, nid := range ref.NodeIDs {
-				if nid == recoveredNodeID {
-					orderCopy := append([]string(nil), ref.NodeIDs...)
-					affected[uid] = uidRecoveryTarget{
-						recoveredIdx: idx,
-						nodeOrder:    orderCopy,
-					}
-					break
-				}
+		if nodeID == "" {
+			if k.kind == kind {
+				return false
 			}
-		}
-	}
-	r.mu.RUnlock()
-
-	if len(affected) == 0 {
-		return 0
-	}
-
-	var toClose []io.Closer
-	r.connMu.Lock()
-	for id, tc := range r.conns {
-		info, ok := affected[tc.UID]
-		if !ok || tc.PathKey == targetPath {
-			continue
-		}
-		shouldReset := false
-		if tc.Kind != kind {
-			// Sitting on a fallback physical network -> migrate back to preferred network+node.
-			shouldReset = true
-		} else {
-			// Same physical network: only reset if current node has worse (higher) priority index
-			// than recoveredNodeID, or is not in the configured priority list.
-			curIdx := -1
-			for idx, nid := range info.nodeOrder {
-				if nid == tc.NodeID {
-					curIdx = idx
-					break
-				}
+			preferred := r.evalSlot(kind, phys, ref, k.v6, k.virtual, r.proxyFeatureEnabled, r.proxyDns, r.outbounds, r.outboundGens, "", "")
+			if preferred.ok {
+				return !onlyIllegal && !r.disableRecoveryReset
 			}
-			if curIdx == -1 || curIdx > info.recoveredIdx {
-				shouldReset = true
-			}
+			// The recovery preference never authorizes a now-forbidden fallback.
+			return preferred.physUp && (!preferred.proxyFailed || !rule.AllowProxyFallback() || r.waiting(kind, ref, r.outbounds))
 		}
-		if shouldReset {
-			toClose = append(toClose, tc.Closer)
-			delete(r.conns, id)
+		recovered := slices.Index(ref.NodeIDs, nodeID)
+		if ref.Type != OutboundTypeProxy || recovered < 0 {
+			return false
 		}
-	}
-	r.connMu.Unlock()
-	for _, c := range toClose {
-		_ = c.Close()
-	}
-	if len(toClose) > 0 {
-		logInfo(fmt.Sprintf("Migrated %d fallback connections back to recovered proxy %s", len(toClose), targetPath))
-	}
-	return len(toClose)
+		current := slices.Index(ref.NodeIDs, k.node)
+		return k.kind != kind || current < 0 || current > recovered
+	})
+	r.mu.Unlock()
+	return retired.finish()
 }
 
 const maxProxyProbeConcurrency = 6
@@ -1355,151 +1493,6 @@ func isInfoPlaceholderNode(cfg ProxyNodeConfig) bool {
 	return false
 }
 
-func (r *Router) ProbeAllConfiguredNodes(physFactory func(NetKind, PhysicalNet) PhysicalDialer) {
-	go r.probeNodeSetSync(physFactory, nil)
-}
-
-// ProbeSelectedNodes probes only the specified proxy node IDs (e.g., candidates of a single ProxyGroup).
-func (r *Router) ProbeSelectedNodes(physFactory func(NetKind, PhysicalNet) PhysicalDialer, nodeIDs []string) {
-	if len(nodeIDs) == 0 {
-		return
-	}
-	filter := make(map[string]bool, len(nodeIDs))
-	for _, id := range nodeIDs {
-		if id != "" {
-			filter[id] = true
-		}
-	}
-	if len(filter) == 0 {
-		return
-	}
-	go r.probeNodeSetSync(physFactory, filter)
-}
-
-func (r *Router) probeAllConfiguredNodesSync(physFactory func(NetKind, PhysicalNet) PhysicalDialer) {
-	r.probeNodeSetSync(physFactory, nil)
-}
-
-func (r *Router) probeNodeSetSync(physFactory func(NetKind, PhysicalNet) PhysicalDialer, filterIDs map[string]bool) {
-	r.mu.RLock()
-	if !r.proxyFeatureEnabled || len(r.nodeConfigs) == 0 {
-		r.mu.RUnlock()
-		return
-	}
-	boundPairs := make(map[PathHealthKey]bool)
-	for _, rule := range r.rules {
-		if rule.WifiOutbound.Type == OutboundTypeProxy {
-			for _, nid := range rule.WifiOutbound.NodeIDs {
-				if filterIDs == nil || filterIDs[nid] {
-					boundPairs[PathHealthKey{Kind: KindWifi, NodeID: nid}] = true
-				}
-			}
-		}
-		if rule.CellularOutbound.Type == OutboundTypeProxy {
-			for _, nid := range rule.CellularOutbound.NodeIDs {
-				if filterIDs == nil || filterIDs[nid] {
-					boundPairs[PathHealthKey{Kind: KindCellular, NodeID: nid}] = true
-				}
-			}
-		}
-	}
-
-	pairs := make(map[PathHealthKey]bool, len(boundPairs)+len(r.nodeConfigs))
-	for pk := range boundPairs {
-		pairs[pk] = true
-	}
-	for nid, cfg := range r.nodeConfigs {
-		if filterIDs != nil && !filterIDs[nid] {
-			continue
-		}
-		if isInfoPlaceholderNode(cfg) && !boundPairs[PathHealthKey{Kind: KindWifi, NodeID: nid}] && !boundPairs[PathHealthKey{Kind: KindCellular, NodeID: nid}] {
-			continue
-		}
-		if r.nets.Wifi.Handle != 0 {
-			pairs[PathHealthKey{Kind: KindWifi, NodeID: nid}] = true
-		} else if r.nets.Cellular.Handle != 0 {
-			pairs[PathHealthKey{Kind: KindCellular, NodeID: nid}] = true
-		}
-	}
-
-	outbounds := make(map[string]Outbound, len(r.outbounds))
-	for k, v := range r.outbounds {
-		outbounds[k] = v
-	}
-	nodeCfgs := make(map[string]ProxyNodeConfig, len(r.nodeConfigs))
-	for k, v := range r.nodeConfigs {
-		nodeCfgs[k] = v
-	}
-	ns := r.nets
-	r.mu.RUnlock()
-
-	physProvider := func(k NetKind) (PhysicalDialer, bool) {
-		p, ok := r.PhysicalNetForKind(k)
-		if !ok {
-			return nil, false
-		}
-		return physFactory(k, p), true
-	}
-
-	// Order bound pairs FIRST so active nodes on HomeScreen update latency + V4/V6 exit IP within ~1-2s.
-	orderedPairs := make([]PathHealthKey, 0, len(pairs))
-	for pk := range boundPairs {
-		if pairs[pk] {
-			orderedPairs = append(orderedPairs, pk)
-		}
-	}
-	for pk := range pairs {
-		if !boundPairs[pk] {
-			orderedPairs = append(orderedPairs, pk)
-		}
-	}
-
-	sem := make(chan struct{}, maxProxyProbeConcurrency)
-	var wg sync.WaitGroup
-	for _, pk := range orderedPairs {
-		cfg, hasCfg := nodeCfgs[pk.NodeID]
-		if !hasCfg {
-			continue
-		}
-		var pn PhysicalNet
-		switch pk.Kind {
-		case KindWifi:
-			pn = ns.Wifi
-		case KindCellular:
-			pn = ns.Cellular
-		}
-		if pn.Handle == 0 {
-			continue
-		}
-		isBound := boundPairs[pk]
-		warmOb := outbounds["node:"+pk.NodeID]
-		if isBound && warmOb == nil {
-			continue
-		}
-		phys := physFactory(pk.Kind, pn)
-
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(key PathHealthKey, nodeCfg ProxyNodeConfig, bound bool, warm Outbound, p PhysicalDialer) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if bound {
-				r.health.ProbeNode(key.Kind, key.NodeID, p, warm, physProvider, true)
-				return
-			}
-			// Unbound node: probe with an ephemeral Outbound and immediately Close() it so
-			// probing large subscriptions never leaves idle Xray-core instances pinned in RAM.
-			ephem := buildOutboundFromConfig(nodeCfg)
-			if ephem == nil {
-				return
-			}
-			defer func() { _ = ephem.Close() }()
-			r.health.ProbeNode(key.Kind, key.NodeID, p, ephem, physProvider, false)
-		}(pk, cfg, isBound, warmOb, phys)
-	}
-	wg.Wait()
-}
-
 func (r *Router) ResetByUID(uid int) int {
 	var dialsToCancel []context.CancelFunc
 	var toClose []io.Closer
@@ -1507,6 +1500,7 @@ func (r *Router) ResetByUID(uid int) int {
 	r.uidRuleGens[uid]++
 	newGen := r.uidRuleGens[uid]
 	r.connMu.Lock()
+	r.clearTicketsLocked(map[int]bool{uid: true})
 	r.connUidGens[uid] = newGen
 	for id, d := range r.inFlightDials {
 		if d.UID == uid {
@@ -1538,6 +1532,7 @@ func (r *Router) CloseAllConns() {
 	var dialsToCancel []context.CancelFunc
 	var toClose []io.Closer
 	r.connMu.Lock()
+	r.clearTicketsLocked(nil)
 	for id, d := range r.inFlightDials {
 		dialsToCancel = append(dialsToCancel, d.Cancel)
 		delete(r.inFlightDials, id)
@@ -1655,19 +1650,28 @@ func (r *Router) StatsJSON() string {
 	}
 	r.uidStatsMu.Unlock()
 
-	stats := EngineStats{
-		Running:       r.running.Load(),
-		ActiveTcp:     r.activeTcp.Load(),
-		ActiveUdp:     r.activeUdp.Load(),
-		WifiBytes:     r.wifiBytes.Load(),
-		CellularBytes: r.cellularBytes.Load(),
-		BlockedFlows:  r.blockedFlows.Load(),
-		UidUnresolved: r.uidUnresolved.Load(),
-		DnsWifiCount:  r.dnsWifiCount.Load(),
-		DnsCellCount:  r.dnsCellCount.Load(),
-		UidStats:      uidCopy,
-		NodeHealth:    r.health.Snapshots(),
-		RecentEvents:  evCopy,
+	r.mu.RLock()
+	count := len(r.nodeConfigs)
+	activity := make(map[string]int64, len(r.groupActivity))
+	for key, counter := range r.groupActivity {
+		activity[key] = counter.Load()
+	}
+	r.mu.RUnlock()
+	stats := EngineStats{GroupActivity: activity,
+		ProxyOutboundCount: count,
+		ActiveProbes:       r.activeProbes.Load(),
+		Running:            r.running.Load(),
+		ActiveTcp:          r.activeTcp.Load(),
+		ActiveUdp:          r.activeUdp.Load(),
+		WifiBytes:          r.wifiBytes.Load(),
+		CellularBytes:      r.cellularBytes.Load(),
+		BlockedFlows:       r.blockedFlows.Load(),
+		UidUnresolved:      r.uidUnresolved.Load(),
+		DnsWifiCount:       r.dnsWifiCount.Load(),
+		DnsCellCount:       r.dnsCellCount.Load(),
+		UidStats:           uidCopy,
+		NodeHealth:         r.health.Snapshots(),
+		RecentEvents:       evCopy,
 	}
 	b, _ := json.Marshal(stats)
 	return string(b)

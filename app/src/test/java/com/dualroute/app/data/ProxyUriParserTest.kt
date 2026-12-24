@@ -173,4 +173,27 @@ class ProxyUriParserTest {
         assertEquals(ProxyProtocol.TROJAN, res.nodes[0].protocol)
         assertEquals(ProxyProtocol.HYSTERIA2, res.nodes[1].protocol)
     }
+    @Test
+    fun httpProxyTlsIsRetainedInBothFormats() {
+        for (text in listOf(
+            "proxies:\n  - {name: sample, type: http, server: 127.0.0.1, port: 8443, tls: true, servername: proxy.example}",
+            """{"outbounds":[{"type":"http","tag":"sample","server":"127.0.0.1","server_port":8443,"tls":{"enabled":true,"server_name":"proxy.example"}}]}"""
+        )) {
+            val node = ProxyUriParser.parseBatch(text, "", "").nodes.single()
+            org.junit.Assert.assertEquals("tls", node.security)
+            org.junit.Assert.assertEquals("proxy.example", node.sni)
+        }
+    }
+    @Test
+    fun rejectInvalidSecurityInsteadOfFallingBackToPlaintext() {
+        val uri = "vless://11111111-1111-1111-1111-111111111111@example.invalid:443?security="
+        for (bad in listOf(uri + "tlss","https://example.invalid:443?security=none",
+            "socks5://example.invalid:1080?tls=1",
+            "proxies:\n  - {name: sample, type: vless, server: example.invalid, port: 443, uuid: sample, tls: typo}",
+            """{"outbounds":[{"type":"vless","tag":"sample","server":"example.invalid","server_port":443,"uuid":"sample","tls":{"enabled":"wrong"}}]}""")) {
+            assertEquals(0, ProxyUriParser.parseBatch(bad).nodes.size)
+        }
+        assertEquals("tls", ProxyUriParser.parseSingle("https://example.invalid:443")?.security)
+        for (mode in listOf("none","tls","reality")) assertEquals(mode, ProxyUriParser.parseSingle(uri + mode)?.security)
+    }
 }

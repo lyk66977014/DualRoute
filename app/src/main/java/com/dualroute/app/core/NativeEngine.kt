@@ -40,19 +40,24 @@ object NativeEngine {
     external fun nativeResetConnectionsForNetwork(oldHandle: Long)
     external fun nativeResetConnectionsForUid(uid: Int)
     external fun nativeResetFallbackForKind(kind: String)
-    external fun nativeProbeProxies()
-    external fun nativeProbeProxyIds(idsJson: String)
+    external fun nativeAttachCallback(callback: NativeCallback)
+    external fun nativeProbeCatalog(requestJson: String)
     external fun nativeGetStatsJson(): String
 
     fun encodeDnsList(dns: List<String>): String = JSONArray(dns).toString()
 
     fun encodePoliciesEnvelope(
         lanBypass: Boolean,
+        resetFallbackOnRecovery: Boolean,
         proxyFeatureEnabled: Boolean,
         proxyDns: List<String>,
         proxyNodes: List<ProxyNodeConfig>,
         uidRules: Map<Int, AppRoutingRule>,
         probeUrl: String = "",
+        fallbackWaitSec: Int = 300,
+        probeEpoch: Long = 0L,
+        probeWifi: Boolean = false,
+        probeCellular: Boolean = false,
     ): String {
         val rulesObj = JSONObject()
         for ((uid, rule) in uidRules) {
@@ -63,12 +68,16 @@ object NativeEngine {
                 JSONObject()
                     .put("type", rule.wifiOutbound.type.name)
                     .put("nodeIds", JSONArray(rule.wifiOutbound.nodeIds))
+                    .put("binding", rule.wifiOutbound.binding)
+                    .put("autoGroup", rule.wifiOutbound.autoGroup)
             )
             rObj.put(
                 "cellularOutbound",
                 JSONObject()
                     .put("type", rule.cellularOutbound.type.name)
                     .put("nodeIds", JSONArray(rule.cellularOutbound.nodeIds))
+                    .put("binding", rule.cellularOutbound.binding)
+                    .put("autoGroup", rule.cellularOutbound.autoGroup)
             )
             rObj.put("fallbackOnProxyFailure", rule.fallbackOnProxyFailure)
             rulesObj.put(uid.toString(), rObj)
@@ -112,9 +121,14 @@ object NativeEngine {
         }
         return JSONObject()
             .put("lanBypass", lanBypass)
+            .put("resetFallbackOnRecovery", resetFallbackOnRecovery)
             .put("proxyFeatureEnabled", proxyFeatureEnabled)
             .put("proxyDns", JSONArray(proxyDns))
             .put("probeUrl", probeUrl)
+            .put("fallbackWaitSec", fallbackWaitSec)
+            .put("probeEpoch", probeEpoch)
+            .put("wifi", probeWifi)
+            .put("cellular", probeCellular)
             .put("proxyNodes", nodesArr)
             .put("rules", rulesObj)
             .toString()
@@ -139,6 +153,10 @@ object NativeEngine {
                         reason = e.optString("reason"),
                     )
                 )
+            }
+            val groupActivity = mutableMapOf<String, Long>()
+            obj.optJSONObject("groupActivity")?.let { counts ->
+                counts.keys().forEach { key -> groupActivity[key] = counts.optLong(key) }
             }
             val uidStatsMap = HashMap<Int, UidTrafficStatsUi>()
             val uObj = obj.optJSONObject("uidStats")
@@ -191,6 +209,7 @@ object NativeEngine {
                 dnsWifiCount = obj.optLong("dnsWifiCount"),
                 dnsCellCount = obj.optLong("dnsCellCount"),
                 uidStats = uidStatsMap,
+                groupActivity = groupActivity,
                 nodeHealth = nodeHealthMap,
                 recentEvents = events.reversed(),
             )

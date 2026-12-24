@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="widget_surface">#F4F6FB</color>
-    <color name="widget_row_bg">#E9EEF7</color>
-    <color name="widget_text_primary">#191C20</color>
-    <color name="widget_text_secondary">#555E6B</color>
-    <color name="widget_accent">#2563EB</color>
-    <color name="widget_accent_container">#D8E5FF</color>
-    <color name="widget_on_accent_container">#0F2D6B</color>
-    <color name="widget_roaming_container">#FDE7D2</color>
-    <color name="widget_on_roaming_container">#6E3500</color>
+    <color name="widget_surface">@android:color/system_neutral1_50</color>
+    <color name="widget_row_bg">@android:color/system_neutral2_100</color>
+    <color name="widget_text_primary">@android:color/system_neutral1_900</color>
+    <color name="widget_text_secondary">@android:color/system_neutral2_600</color>
+    <color name="widget_accent">@android:color/system_accent1_600</color>
+    <color name="widget_accent_container">@android:color/system_accent1_100</color>
+    <color name="widget_on_accent_container">@android:color/system_accent1_900</color>
+    <color name="widget_roaming_container">@android:color/system_accent3_100</color>
+    <color name="widget_on_roaming_container">@android:color/system_accent3_900</color>
     <color name="widget_stop_container">#FADAD6</color>
     <color name="widget_on_stop_container">#8C1D18</color>
 </resources>

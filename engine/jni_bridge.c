@@ -21,8 +21,7 @@ extern void goUpdatePolicies(const char *policiesJson);
 extern void goResetConnectionsForNetwork(uint64_t oldHandle);
 extern void goResetConnectionsForUid(int uid);
 extern void goResetFallbackForRecoveredKind(const char *kind);
-extern void goProbeProxies(void);
-extern void goProbeProxyIds(const char *idsJson);
+extern void goProbeCatalog(const char *payload);
 extern char *goGetStatsJson(void);
 
 static JavaVM *g_jvm = NULL;
@@ -73,37 +72,42 @@ static void detach_env(int did_attach) {
 }
 
 int dr_protect_fd(int fd) {
-    pthread_mutex_lock(&g_cb_lock);
-    jobject cb = g_callback_obj;
-    jmethodID mid = g_protect_mid;
-    pthread_mutex_unlock(&g_cb_lock);
-
-    if (cb == NULL || mid == NULL) return 0;
-
     int did_attach = 0;
     JNIEnv *env = attach_env(&did_attach);
     if (env == NULL) return 0;
+    pthread_mutex_lock(&g_cb_lock);
+    jobject cb = g_callback_obj ? (*env)->NewLocalRef(env, g_callback_obj) : NULL;
+    jmethodID mid = g_protect_mid;
+    pthread_mutex_unlock(&g_cb_lock);
+    if (cb == NULL || mid == NULL) {
+        if (cb) (*env)->DeleteLocalRef(env, cb);
+        detach_env(did_attach);
+        return 0;
+    }
 
     jboolean ok = (*env)->CallBooleanMethod(env, cb, mid, (jint)fd);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         ok = JNI_FALSE;
     }
+    (*env)->DeleteLocalRef(env, cb);
     detach_env(did_attach);
     return ok == JNI_TRUE ? 1 : 0;
 }
 
 int dr_resolve_owner_uid(int proto, const char *src_ip, int src_port, const char *dst_ip, int dst_port) {
-    pthread_mutex_lock(&g_cb_lock);
-    jobject cb = g_callback_obj;
-    jmethodID mid = g_resolve_uid_mid;
-    pthread_mutex_unlock(&g_cb_lock);
-
-    if (cb == NULL || mid == NULL) return -1;
-
     int did_attach = 0;
     JNIEnv *env = attach_env(&did_attach);
     if (env == NULL) return -1;
+    pthread_mutex_lock(&g_cb_lock);
+    jobject cb = g_callback_obj ? (*env)->NewLocalRef(env, g_callback_obj) : NULL;
+    jmethodID mid = g_resolve_uid_mid;
+    pthread_mutex_unlock(&g_cb_lock);
+    if (cb == NULL || mid == NULL) {
+        if (cb) (*env)->DeleteLocalRef(env, cb);
+        detach_env(did_attach);
+        return -1;
+    }
 
     jstring j_src = (*env)->NewStringUTF(env, src_ip ? src_ip : "");
     jstring j_dst = (*env)->NewStringUTF(env, dst_ip ? dst_ip : "");
@@ -114,6 +118,7 @@ int dr_resolve_owner_uid(int proto, const char *src_ip, int src_port, const char
     }
     if (j_src != NULL) (*env)->DeleteLocalRef(env, j_src);
     if (j_dst != NULL) (*env)->DeleteLocalRef(env, j_dst);
+    (*env)->DeleteLocalRef(env, cb);
     detach_env(did_attach);
     return (int)uid;
 }
@@ -124,10 +129,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     return JNI_VERSION_1_6;
 }
 
-JNIEXPORT jint JNICALL
-Java_com_dualroute_app_core_NativeEngine_nativeStart(
-    JNIEnv *env, jobject thiz, jint tunFd, jint mtu, jobject callback
-) {
+JNIEXPORT void JNICALL
+Java_com_dualroute_app_core_NativeEngine_nativeAttachCallback(JNIEnv *env, jobject thiz, jobject callback) {
     (void)thiz;
     pthread_mutex_lock(&g_cb_lock);
     if (g_callback_obj != NULL) {
@@ -142,6 +145,14 @@ Java_com_dualroute_app_core_NativeEngine_nativeStart(
         (*env)->DeleteLocalRef(env, cls);
     }
     pthread_mutex_unlock(&g_cb_lock);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_dualroute_app_core_NativeEngine_nativeStart(
+    JNIEnv *env, jobject thiz, jint tunFd, jint mtu, jobject callback
+) {
+    (void)thiz;
+    Java_com_dualroute_app_core_NativeEngine_nativeAttachCallback(env, thiz, callback);
     return (jint)goStartEngine((int)tunFd, (int)mtu);
 }
 
@@ -219,22 +230,15 @@ Java_com_dualroute_app_core_NativeEngine_nativeResetFallbackForKind(
 }
 
 JNIEXPORT void JNICALL
-Java_com_dualroute_app_core_NativeEngine_nativeProbeProxies(
-    JNIEnv *env, jobject thiz
-) {
-    (void)env;
-    (void)thiz;
-    goProbeProxies();
-}
-
-JNIEXPORT void JNICALL
-Java_com_dualroute_app_core_NativeEngine_nativeProbeProxyIds(
-    JNIEnv *env, jobject thiz, jstring idsJson
+Java_com_dualroute_app_core_NativeEngine_nativeProbeCatalog(
+    JNIEnv *env, jobject thiz, jstring payload
 ) {
     (void)thiz;
-    const char *json = idsJson ? (*env)->GetStringUTFChars(env, idsJson, NULL) : "[]";
-    goProbeProxyIds(json);
-    if (idsJson) (*env)->ReleaseStringUTFChars(env, idsJson, json);
+    if (!payload) return;
+    const char *json = (*env)->GetStringUTFChars(env, payload, NULL);
+    if (!json) return;
+    goProbeCatalog(json);
+    (*env)->ReleaseStringUTFChars(env, payload, json);
 }
 
 JNIEXPORT jstring JNICALL

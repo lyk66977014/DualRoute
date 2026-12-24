@@ -171,7 +171,7 @@ private fun WidgetConfigScreen(
                         RowToggleItem("顶栏（运行状态 + 启停 + 刷新）", showHeader) { showHeader = it }
                         RowToggleItem("Wi-Fi 行（出口 IP + 流量）", showWifi) { showWifi = it }
                         RowToggleItem("漫游 / 数据行（出口 IP + 流量）", showCellular) { showCellular = it }
-                        RowToggleItem("代理行（当前主节点 + 延迟）", showProxy) { showProxy = it }
+                        RowToggleItem("代理行（候选节点与延迟）", showProxy) { showProxy = it }
                     }
                 }
             }

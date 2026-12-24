@@ -42,10 +42,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
@@ -77,8 +75,6 @@ import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -135,8 +131,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.dualroute.app.BuildConfig
 import com.dualroute.app.data.AppSettings
+import com.dualroute.app.model.sharedRule
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import com.dualroute.app.data.PolicyStore
 import com.dualroute.app.data.ProxyNodeStore
 import com.dualroute.app.data.ProxyUriParser
@@ -161,6 +161,7 @@ import com.dualroute.app.ui.components.AppIconMemoryCache
 import com.dualroute.app.ui.components.InstalledAppIcon
 import com.dualroute.app.ui.theme.DualRouteTheme
 import com.dualroute.app.vpn.DualRouteVpnService
+import com.dualroute.app.vpn.BoundNodeLabel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
@@ -209,8 +210,7 @@ class MainActivity : ComponentActivity() {
         policyStore = PolicyStore(applicationContext)
         nodeStore = ProxyNodeStore(applicationContext)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -375,14 +375,31 @@ private fun DualRouteApp(
             }
             .distinctUntilChanged()
     }.collectAsState(initial = RestartBannerState())
-    val pendingManagedPackages = remember(settings.rules, context.packageName) {
-        settings.rules.filterKeys { it != context.packageName }
-            .filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
-            .keys
-    }
-    val allowlistChanged = restartBanner.running && pendingManagedPackages != restartBanner.appliedManagedPackages
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    if (settings.legacyProxyPending) {
+        var migrating by remember { mutableStateOf(false) }
+        var failed by remember { mutableStateOf(false) }
+        fun migrate(restore: Boolean) {
+            if (migrating) return
+            migrating = true
+            scope.launch {
+                runCatching { policyStore.resolveLegacyProxies(restore) }
+                    .onSuccess { onConfigChanged("已迁移旧版代理设置") }
+                    .onFailure { failed = true }
+                migrating = false
+            }
+        }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("如何处理旧版代理绑定？") },
+            text = { Text(if (failed) "迁移失败，原配置已保留，请重试。" else
+                "旧版未启用代理。新版按应用策略自动使用代理。恢复绑定后，应用配置时会使用原节点。选择继续直连会把旧规则另存为模板，并将应用的代理出站改为直连。") },
+            confirmButton = { TextButton(enabled = !migrating, onClick = { migrate(true) }) { Text("恢复绑定") } },
+            dismissButton = { TextButton(enabled = !migrating, onClick = { migrate(false) }) { Text("另存并继续直连") } },
+        )
+    }
 
     // Wait for authoritative service feedback before showing apply result to the user.
     var lastShownFeedbackId by remember { mutableStateOf(restartBanner.lastApplyFeedback?.id ?: 0L) }
@@ -413,7 +430,7 @@ private fun DualRouteApp(
                     // allowlist/config changes without bypassing allowlist confirmation or rebuilding TUN.
                     if (restartBanner.running) {
                         onConfigChanged("加密仓库已恢复，请确认应用配置")
-                        snackbarHostState.showSnackbar("加密仓库已恢复（原受管名单保持不变，请点击下方应用生效）")
+                        snackbarHostState.showSnackbar("加密仓库已恢复（原受管名单保持不变，请点击下方「重启」生效）")
                     } else {
                         snackbarHostState.showSnackbar("加密仓库已恢复")
                     }
@@ -426,26 +443,93 @@ private fun DualRouteApp(
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var rawApps by remember { mutableStateOf<List<RawInstalledApp>>(emptyList()) }
+    val pendingManagedPackages = remember(settings.rules, rawApps) {
+        rawApps.mapNotNullTo(hashSetOf()) { app ->
+            app.packageName.takeIf { it != context.packageName &&
+                (settings.rules[it]?.policy ?: AppNetworkPolicy.SYSTEM_DEFAULT) != AppNetworkPolicy.SYSTEM_DEFAULT }
+        }
+    }
+    val allowlistChanged = restartBanner.running && pendingManagedPackages != restartBanner.appliedManagedPackages
     var refreshingSubId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        nodeStore.currentNodes()
-        nodeStore.currentGroups()
-        nodeStore.currentSubscriptions()
+    val lifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    val demand by androidx.compose.runtime.produceState<Boolean?>(null) {
+        DualRouteVpnService.uiState.map { it.proxyDemand }.distinctUntilChanged().collect { value = it }
+    }
+    LaunchedEffect(selectedTab, visible, demand) {
+        if (!visible || selectedTab == 0 || selectedTab == 3) {
+            if (demand == false) nodeStore.releaseIdleCatalog()
+        } else {
+            nodeStore.currentNodes()
+            nodeStore.currentGroups()
+            if (selectedTab != 1) nodeStore.currentSubscriptions()
+        }
     }
 
     LaunchedEffect(settings.showSystemApps) {
         rawApps = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
     }
 
+    LaunchedEffect(storeHealth.status, settings.rules, settings.routingTemplates) {
+        if (!storeHealth.isLocked && !settings.legacyProxyPending) {
+            try {
+                if (policyStore.migrateCandidates(nodeStore)) {
+                    onConfigChanged("旧版候选节点已按顺序保存为故障转移组")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("旧版组合暂无法迁移，已保留原配置")
+            }
+        }
+    }
+    val peers = remember(rawApps) {
+        rawApps.groupBy { it.uid }.values.filter { it.size > 1 }.flatMap { group ->
+            val names = group.map { it.packageName }.sorted()
+            names.map { it to names }
+        }.toMap()
+    }
+    var pendingShared by remember { mutableStateOf<Pair<Set<String>, RoutingPolicyPatch>?>(null) }
+    suspend fun saveRules(targets: Set<String>, patch: RoutingPolicyPatch) {
+        if (targets.any { it in peers }) {
+            pendingShared = targets to patch
+        } else {
+            policyStore.applyRoutingPatch(targets, patch)
+            onConfigChanged("已更新 ${targets.size} 个应用策略")
+        }
+    }
+    pendingShared?.let { (targets, patch) ->
+        val linked = targets.flatMap { peers[it].orEmpty() }.toSet()
+        val labels = rawApps.filter { it.packageName in linked }.joinToString("\n") { "${it.label} · ${it.packageName}" }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingShared = null },
+            title = { Text("共同应用网络策略？") },
+            text = { Text("以下应用共享网络身份，同一 UID 下的策略会一起更新。已有冲突的应用在统一前将阻断联网。\n\n$labels",
+                modifier = Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = {
+                pendingShared = null
+                scope.launch {
+                    runCatching { policyStore.applyRoutingPatch(targets, patch, peers) }
+                        .onSuccess { onConfigChanged("共享网络身份策略已更新") }
+                        .onFailure { snackbarHostState.showSnackbar("策略保存失败，请重试") }
+                }
+            }) { Text("一起应用") } },
+            dismissButton = { TextButton(onClick = { pendingShared = null }) { Text("取消") } },
+        )
+    }
     val apps = remember(rawApps, settings.showSystemApps, settings.rules) {
         rawApps.asSequence()
             .filter { app ->
                 settings.showSystemApps || !app.isSystem || app.isLaunchable || app.packageName in settings.rules
             }
             .map { app ->
-                val rule = settings.rules[app.packageName] ?: AppRoutingRule()
+                val members = peers[app.packageName] ?: listOf(app.packageName)
+                val shared = sharedRule(members.mapNotNull(settings.rules::get))
+                val rule = if (shared.rule.policy == AppNetworkPolicy.SYSTEM_DEFAULT)
+                    settings.rules[app.packageName] ?: shared.rule else shared.rule
                 InstalledAppItem(
+                    sharedCount = members.size, sharedConflict = shared.conflict,
                     packageName = app.packageName,
                     label = app.label,
                     uid = app.uid,
@@ -591,7 +675,7 @@ private fun DualRouteApp(
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(
-                                        text = if (allowlistChanged) "受管名单已变化，需重建 VPN" else "规则/配置已修改，热应用生效",
+                                        text = if (allowlistChanged) "受管名单已变化，需重建 VPN" else "配置已修改，重启后生效",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = contentTint,
@@ -601,7 +685,7 @@ private fun DualRouteApp(
                                         allowlistChanged && !restartBanner.isSystemLockdownEnabled ->
                                             "未开系统阻断，切换瞬间受管应用可能短暂走默认网络"
                                         !reasonText.isNullOrBlank() -> reasonText
-                                        else -> "点击右侧在现有 VPN 内直接应用"
+                                        else -> "重启后受管应用将重新连接"
                                     }
                                     Text(
                                         text = detailText,
@@ -619,7 +703,7 @@ private fun DualRouteApp(
                                 },
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
-                                Text(if (allowlistChanged) "重建应用" else "应用")
+                                Text("重启")
                             }
                         }
                     }
@@ -640,18 +724,10 @@ private fun DualRouteApp(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = {
-                        BadgedBox(
-                            badge = {
-                                if (settings.policies.isNotEmpty()) {
-                                    Badge { Text("${settings.policies.size}") }
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = if (selectedTab == 1) Icons.Rounded.Apps else Icons.Outlined.Apps,
-                                contentDescription = "应用",
-                            )
-                        }
+                        Icon(
+                            imageVector = if (selectedTab == 1) Icons.Rounded.Apps else Icons.Outlined.Apps,
+                            contentDescription = "应用",
+                        )
                     },
                     label = { Text("应用") },
                 )
@@ -659,18 +735,10 @@ private fun DualRouteApp(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = {
-                        BadgedBox(
-                            badge = {
-                                if (settings.proxyFeatureEnabled && proxyNodes.isNotEmpty()) {
-                                    Badge { Text("${proxyNodes.size}") }
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = if (selectedTab == 2) Icons.Rounded.Hub else Icons.Outlined.Hub,
-                                contentDescription = "节点",
-                            )
-                        }
+                        Icon(
+                            imageVector = if (selectedTab == 2) Icons.Rounded.Hub else Icons.Outlined.Hub,
+                            contentDescription = "节点",
+                        )
                     },
                     label = { Text("节点") },
                 )
@@ -708,8 +776,6 @@ private fun DualRouteApp(
             when (selectedTab) {
                 0 -> HomeScreen(
                     settings = settings,
-                    proxyNodes = proxyNodes,
-                    proxyGroups = proxyGroups,
                     onToggle = onToggleService,
                     onRequestLocationPerm = onRequestLocationPerm,
                     onGoApps = { selectedTab = 1 },
@@ -717,7 +783,6 @@ private fun DualRouteApp(
                 )
                 1 -> AppsScreen(
                     apps = apps,
-                    proxyFeatureEnabled = settings.proxyFeatureEnabled,
                     proxyNodes = proxyNodes,
                     proxyGroups = proxyGroups,
                     routingTemplates = settings.routingTemplates,
@@ -727,34 +792,16 @@ private fun DualRouteApp(
                             snackbarHostState.showSnackbar("已刷新应用列表 (${apps.size})")
                         }
                     },
-                    onSaveRule = { pkg, rule ->
-                        policyStore.setRule(pkg, rule)
-                        onConfigChanged("应用分流策略已更新")
-                    },
-                    onApplyBatchPatch = { pkgs, patch ->
-                        policyStore.applyRoutingPatch(pkgs, patch)
-                        onConfigChanged("已批量更新 ${pkgs.size} 个应用策略")
-                        scope.launch { snackbarHostState.showSnackbar("已保存 ${pkgs.size} 个应用的批量配置") }
-                    },
+                    onSaveRule = { pkg, rule -> saveRules(setOf(pkg), RoutingPolicyPatch.fromRule(rule)) },
+                    onApplyBatchPatch = { pkgs, patch -> saveRules(pkgs, patch) },
                     onSaveTemplate = policyStore::saveRoutingTemplate,
                     onDeleteTemplate = policyStore::deleteRoutingTemplate,
                 )
                 2 -> NodesScreen(
-                    proxyFeatureEnabled = settings.proxyFeatureEnabled,
                     nodes = proxyNodes,
                     groups = proxyGroups,
                     subscriptions = subscriptions,
                     refreshingSubId = refreshingSubId,
-                    onToggleProxyFeature = { enabled ->
-                        scope.launch {
-                            policyStore.setProxyFeatureEnabled(enabled)
-                            onConfigChanged(if (enabled) "已启用代理出站功能" else "已关闭代理出站功能")
-                            snackbarHostState.showSnackbar(
-                                if (enabled) "已启用代理出站功能（可添加节点并绑定应用）"
-                                else "已关闭代理出站功能（恢复纯基础策略，零代理开销）"
-                            )
-                        }
-                    },
                     onSaveNode = { node ->
                         scope.launch {
                             runCatching { nodeStore.saveNode(node) }.onSuccess {
@@ -769,9 +816,7 @@ private fun DualRouteApp(
                         scope.launch {
                             runCatching {
                                 nodeStore.deleteNode(id)
-                                nodeStore.pruneNodeIdsFromGroups(setOf(id))
                             }.onSuccess {
-                                policyStore.removeNodeReferences(id)
                                 onConfigChanged("代理节点已删除")
                                 snackbarHostState.showSnackbar("已删除节点（原代理绑定保持失败关闭，不静默直连）")
                             }.onFailure { err ->
@@ -792,7 +837,6 @@ private fun DualRouteApp(
                     onDeleteGroup = { gid ->
                         scope.launch {
                             runCatching { nodeStore.deleteGroup(gid) }.onSuccess {
-                                policyStore.removeNodeReferences("group:$gid")
                                 onConfigChanged("策略组已删除")
                                 snackbarHostState.showSnackbar("已删除策略组")
                             }.onFailure { err ->
@@ -842,10 +886,17 @@ private fun DualRouteApp(
                             }
                         }
                     },
-                    onRefreshSubscription = { sub ->
+                    onRefreshSubscription = { sub, saveFirst ->
                         scope.launch {
                             refreshingSubId = sub.id
                             try {
+                                val ticket = runCatching {
+                                    if (saveFirst) nodeStore.saveSubscription(sub)
+                                    nodeStore.beginRefresh(sub)
+                                }.getOrElse {
+                                    snackbarHostState.showSnackbar("订阅已变更或无法读取，请重试")
+                                    return@launch
+                                }
                                 val fetched = ProxyUriParser.fetchSubscription(sub.url, sub.userAgent)
                                 fetched.onSuccess { subResult ->
                                     val res = ProxyUriParser.parseBatch(subResult.body, sub.id, sub.name)
@@ -857,16 +908,12 @@ private fun DualRouteApp(
                                             expireEpochSec = subResult.expireEpochSec,
                                         )
                                         runCatching {
-                                            val removedIds = nodeStore.replaceSubscriptionNodes(updatedSub, res.nodes)
-                                            nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
-                                            removedIds
+                                            nodeStore.replaceSubscriptionNodes(updatedSub, res.nodes, ticket)
                                         }.onSuccess { removedIds ->
-                                            for (rid in removedIds) {
-                                                policyStore.removeNodeReferences(rid)
-                                            }
+                                            val missing = if (removedIds.isEmpty()) "" else "，有 " + removedIds.size + " 个旧节点无法匹配，请检查绑定"
                                             onConfigChanged("订阅「${sub.name}」已刷新")
                                             val warn = if (res.warnings.isNotEmpty()) "，${res.warnings.joinToString("；")}" else ""
-                                            snackbarHostState.showSnackbar("订阅「${sub.name}」已更新：${res.nodes.size} 个节点$warn")
+                                            snackbarHostState.showSnackbar("订阅「${sub.name}」已更新：${res.nodes.size} 个节点$missing$warn")
                                         }.onFailure { err ->
                                             snackbarHostState.showSnackbar("刷新写入被阻止：${err.message}")
                                         }
@@ -884,13 +931,8 @@ private fun DualRouteApp(
                     onDeleteSubscription = { subId ->
                         scope.launch {
                             runCatching {
-                                val removedIds = nodeStore.deleteSubscription(subId)
-                                nodeStore.pruneNodeIdsFromGroups(removedIds.toSet())
-                                removedIds
+                                nodeStore.deleteSubscription(subId)
                             }.onSuccess { removedIds ->
-                                for (rid in removedIds) {
-                                    policyStore.removeNodeReferences(rid)
-                                }
                                 onConfigChanged("订阅及其节点已删除")
                                 snackbarHostState.showSnackbar("已删除订阅及其 ${removedIds.size} 个节点")
                             }.onFailure { err ->
@@ -898,17 +940,27 @@ private fun DualRouteApp(
                             }
                         }
                     },
-                    onProbeGroup = { grp ->
-                        DualRouteVpnService.probeGroup(context, grp.id)
-                        scope.launch { snackbarHostState.showSnackbar("已触发策略组「${grp.name}」专属测速") }
+                    onProbeNode = { id ->
+                        if (restartBanner.pending) scope.launch { snackbarHostState.showSnackbar("请先应用待生效的修改再测速") }
+                        else {
+                            DualRouteVpnService.probeNode(context, id)
+                            scope.launch { snackbarHostState.showSnackbar("已开始测试节点") }
+                        }
                     },
                     onProbeAll = {
-                        DualRouteVpnService.probeProxies(context)
-                        scope.launch { snackbarHostState.showSnackbar("已触发代理节点健康探测") }
+                        if (restartBanner.pending) scope.launch { snackbarHostState.showSnackbar("请先应用待生效的修改再测速") }
+                        else {
+                            DualRouteVpnService.probeProxies(context)
+                            scope.launch { snackbarHostState.showSnackbar("已触发代理节点健康探测") }
+                        }
                     },
                 )
                 3 -> LogsScreen(uidToLabel = uidToLabel)
                 4 -> SettingsScreen(
+                    onProbeOptions = { url, minutes -> scope.launch {
+                        policyStore.setProbeOptions(url, minutes)
+                        onConfigChanged("代理检测设置已更新")
+                    } },
                     settings = settings,
                     onToggleResetFallback = { enabled ->
                         scope.launch {
@@ -964,41 +1016,8 @@ private fun DualRouteApp(
                     onToggleSystemApps = { enabled ->
                         scope.launch { policyStore.setShowSystemApps(enabled) }
                     },
-                    onExportBackup = { ctx, includeSubs ->
-                        scope.launch {
-                            val json = policyStore.exportBackupJson(
-                                groups = nodeStore.currentGroups(),
-                                subscriptions = nodeStore.currentSubscriptions(),
-                                includeSubscriptions = includeSubs,
-                            )
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("DualRoute Backup", json))
-                            val extra = if (includeSubs) "（含 ${subscriptions.size} 个订阅与 ${proxyGroups.size} 个策略组）" else "（脱敏，含 ${proxyGroups.size} 个策略组，不含订阅令牌）"
-                            snackbarHostState.showSnackbar("已复制 ${settings.policies.size} 条规则备份 JSON 到剪贴板$extra")
-                        }
-                    },
-                    onImportBackup = { raw ->
-                        scope.launch {
-                            val res = policyStore.importBackupJson(raw)
-                            res.onSuccess { summary ->
-                                for (g in summary.groups) {
-                                    nodeStore.saveGroup(g)
-                                }
-                                for (s in summary.subscriptions) {
-                                    nodeStore.saveSubscription(s)
-                                }
-                                onConfigChanged("已导入规则备份")
-                                val parts = buildList {
-                                    add("${summary.ruleCount} 条规则")
-                                    if (summary.groupCount > 0) add("${summary.groupCount} 个策略组")
-                                    if (summary.subscriptionCount > 0) add("${summary.subscriptionCount} 个订阅（请到节点页刷新拉取）")
-                                        if (summary.templateCount > 0) add("${summary.templateCount} 个策略模板")
-                                }
-                                snackbarHostState.showSnackbar("成功导入 ${parts.joinToString("、")}")
-                            }.onFailure { err ->
-                                snackbarHostState.showSnackbar("导入失败：${err.message}")
-                            }
-                        }
+                    backupControls = {
+                        BackupControls(nodeStore, policyStore, onConfigChanged) { snackbarHostState.showSnackbar(it) }
                     },
                     onResetAll = {
                         scope.launch {
@@ -1051,6 +1070,8 @@ private data class HomeHeaderAndNetSlice(
     val lastError: String? = null,
     val networks: DualNetworkSnapshot = DualNetworkSnapshot(),
     val nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
+    val demand: Boolean = false,
+    val candidates: List<BoundNodeLabel> = emptyList(),
 )
 
 private data class HomeMetricsSlice(
@@ -1067,8 +1088,6 @@ private data class HomeMetricsSlice(
 @Composable
 private fun HomeScreen(
     settings: AppSettings,
-    proxyNodes: List<ProxyNodeConfig>,
-    proxyGroups: List<ProxyGroupConfig>,
     onToggle: (Boolean) -> Unit,
     onRequestLocationPerm: () -> Unit,
     onGoApps: () -> Unit,
@@ -1087,6 +1106,8 @@ private fun HomeScreen(
                     lastError = it.lastError,
                     networks = it.networks,
                     nodeHealth = it.stats.nodeHealth,
+                    demand = it.proxyDemand,
+                    candidates = it.boundNodes,
                 )
             }
             .distinctUntilChanged()
@@ -1257,9 +1278,6 @@ private fun HomeScreen(
                 TextButton(
                     onClick = {
                         DualRouteVpnService.probeExitIps(context)
-                        if (settings.proxyFeatureEnabled) {
-                            DualRouteVpnService.probeProxies(context)
-                        }
                     },
                     enabled = state.running && !isProbing,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -1307,23 +1325,9 @@ private fun HomeScreen(
         }
         // Card 3: 代理出站状态（实际 V4/V6 连通、延迟、代理出口 IP）
         item {
-            val rawBoundRefs = remember(settings.rules) {
-                buildList {
-                    for (r in settings.rules.values) {
-                        if (r.policy == AppNetworkPolicy.SYSTEM_DEFAULT) continue
-                        if (r.wifiOutbound.type == OutboundType.PROXY) addAll(r.wifiOutbound.nodeIds)
-                        if (r.cellularOutbound.type == OutboundType.PROXY) addAll(r.cellularOutbound.nodeIds)
-                    }
-                }.distinct()
-            }
-            val expandedBoundIds = remember(rawBoundRefs, proxyNodes, proxyGroups, state.nodeHealth) {
-                expandOutboundNodeIds(rawBoundRefs, proxyNodes, proxyGroups, state.nodeHealth)
-            }
             ProxyStatusCard(
-                proxyEnabled = settings.proxyFeatureEnabled,
-                nodes = proxyNodes,
-                groups = proxyGroups,
-                boundNodeIds = expandedBoundIds,
+                proxyEnabled = state.demand,
+                nodes = state.candidates,
                 nodeHealth = state.nodeHealth,
                 serviceRunning = state.running,
                 proxyDnsLabel = formatProxyDnsLabel(settings.proxyDnsMode, settings.proxyCustomDns),
@@ -1610,9 +1614,7 @@ private fun AccentTag(text: String, container: Color, content: Color) {
 @Composable
 private fun ProxyStatusCard(
     proxyEnabled: Boolean,
-    nodes: List<ProxyNodeConfig>,
-    groups: List<ProxyGroupConfig>,
-    boundNodeIds: List<String>,
+    nodes: List<BoundNodeLabel>,
     nodeHealth: Map<String, ProxyHealthUi>,
     serviceRunning: Boolean,
     proxyDnsLabel: String,
@@ -1644,8 +1646,7 @@ private fun ProxyStatusCard(
                     val hdr = buildString {
                         append("代理出站")
                         if (proxyEnabled) {
-                            append(" · ${nodes.size} 节点")
-                            if (groups.isNotEmpty()) append(" · ${groups.size} 组")
+                            append(" · ${nodes.size} 个绑定节点")
                         }
                     }
                     Text(
@@ -1662,7 +1663,12 @@ private fun ProxyStatusCard(
                     color = if (proxyEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
                 ) {
                     Text(
-                        text = if (proxyEnabled) "已启用" else "未启用",
+                        text = when {
+                            !serviceRunning -> "未运行"
+                            !proxyEnabled -> "空闲"
+                            nodes.isEmpty() -> "不可用"
+                            else -> "已绑定"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = if (proxyEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1672,20 +1678,15 @@ private fun ProxyStatusCard(
             }
 
             if (proxyEnabled && nodes.isNotEmpty()) {
-                val nodeById = remember(nodes) { nodes.associateBy { it.id } }
-                val primaryNode = remember(nodes, boundNodeIds) {
-                    boundNodeIds.firstNotNullOfOrNull { nodeById[it] }
-                        ?: nodes.firstOrNull { !it.isInfoPlaceholder }
-                        ?: nodes.first()
-                }
-                val h = nodeHealth["WIFI:node:${primaryNode.id}"] ?: nodeHealth["CELLULAR:node:${primaryNode.id}"]
+                val primaryNode = nodes.first()
+                val h = nodeHealth[primaryNode.healthKey]
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
-                    SmallTag("主 ${primaryNode.name}")
+                    SmallTag("节点 · ${primaryNode.name}")
                     if (h != null) {
                         val isBad = h.status == "UNHEALTHY"
                         AccentTag(
@@ -1720,9 +1721,13 @@ private fun ProxyStatusCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            } else if (!proxyEnabled) {
+            } else {
                 Text(
-                    "默认关闭 · 零代理开销，点击可管理节点与策略组",
+                    when {
+                        !serviceRunning -> "启动后按应用策略加载代理"
+                        proxyEnabled -> "代理绑定没有可用节点，请检查节点或策略组"
+                        else -> "当前没有生效的代理绑定"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1743,7 +1748,7 @@ private fun ProxyStatusCard(
                 )
                 if (proxyEnabled && serviceRunning && nodes.isNotEmpty()) {
                     Text(
-                        text = "测出口/节点",
+                        text = "全部测速",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold,
@@ -1810,7 +1815,6 @@ private fun SmallTag(text: String) {
 @Composable
 private fun AppsScreen(
     apps: List<InstalledAppItem>,
-    proxyFeatureEnabled: Boolean,
     proxyNodes: List<ProxyNodeConfig>,
     proxyGroups: List<ProxyGroupConfig>,
     routingTemplates: List<RoutingPolicyTemplate>,
@@ -1960,8 +1964,8 @@ private fun AppsScreen(
                 val toggleSelection = {
                     selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
                 }
-                val summary = remember(app.rule, proxyFeatureEnabled, referenceNames) {
-                    summarizeAppPolicy(app.rule, proxyFeatureEnabled, referenceNames)
+                val summary = remember(app.rule, referenceNames) {
+                    summarizeAppPolicy(app.rule, true, referenceNames)
                 }
                 ListItem(
                     headlineContent = {
@@ -1973,16 +1977,12 @@ private fun AppsScreen(
                                 app.packageName, style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                if (summary.showNetworkRole) "主：${summary.primary}" else summary.primary,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (summary.showNetworkRole) colors.primary else colors.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            if (app.sharedCount > 1) Text(
+                                if (app.sharedConflict) "共享 UID 策略冲突 · 暂时阻断" else "${app.sharedCount} 个应用共享 UID",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (app.sharedConflict) colors.error else colors.onSurfaceVariant,
                             )
-                            summary.backup?.let {
-                                Text("备：$it", style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            PolicyPills(app.policy, summary)
                             if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
                         }
                     },
@@ -2015,7 +2015,6 @@ private fun AppsScreen(
             subtitle = "${app.packageName} · UID ${app.uid}",
             initial = RoutingPolicyPatch.fromRule(app.rule),
             confirmLabel = "保存策略",
-            proxyEnabled = proxyFeatureEnabled,
             nodes = proxyNodes,
             groups = proxyGroups,
             onDismiss = { editingApp = null },
@@ -2029,19 +2028,19 @@ private fun AppsScreen(
     if (batchEditorSelection.isNotEmpty()) {
         val targets = batchEditorSelection
         val hidden = targets.count { it !in visibleIds }
-        val initial = remember(targets, apps) {
-            apps.filter { it.packageName in targets }.map { it.rule }.commonRuleValues()
+        val rules = remember(targets, apps) {
+            apps.filter { it.packageName in targets }.map { it.rule }
         }
         RoutingRuleEditor(
             title = "批量配置",
             subtitle = if (hidden > 0) "已选 ${targets.size} 个应用，其中 $hidden 个不在当前结果。"
             else "已选 ${targets.size} 个应用",
-            initial = initial,
+            initial = rules.commonRuleValues(),
             confirmLabel = "应用至 ${targets.size} 个应用",
-            proxyEnabled = proxyFeatureEnabled,
             nodes = proxyNodes,
             groups = proxyGroups,
             batch = true,
+            batchRules = rules,
             onDismiss = { batchEditorSelection = emptySet() },
             onConfirm = { patch, _ ->
                 onApplyBatchPatch(targets, patch)
@@ -2055,7 +2054,6 @@ private fun AppsScreen(
         val targets = templateSelection
         RoutingTemplatesSheet(
             templates = routingTemplates,
-            proxyEnabled = proxyFeatureEnabled,
             nodes = proxyNodes,
             groups = proxyGroups,
             onDismiss = {
@@ -2367,6 +2365,7 @@ private fun LogsScreen(uidToLabel: Map<Int, String>) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
+    onProbeOptions: (String, Int) -> Unit,
     settings: AppSettings,
     onToggleResetFallback: (Boolean) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
@@ -2376,19 +2375,15 @@ private fun SettingsScreen(
     onSelectProxyDns: (ProxyDnsMode, String) -> Unit,
     onSelectCellularDns: (CellularDnsMode, String) -> Unit,
     onToggleSystemApps: (Boolean) -> Unit,
-    onExportBackup: (Context, Boolean) -> Unit,
-    onImportBackup: (String) -> Unit,
+    backupControls: @Composable () -> Unit,
     onResetAll: () -> Unit,
 ) {
     val context = LocalContext.current
     var showWifiDnsDialog by remember { mutableStateOf(false) }
     var showProxyDnsDialog by remember { mutableStateOf(false) }
     var showCellularDnsDialog by remember { mutableStateOf(false) }
-    var showImportDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
-    var includeSubsInBackup by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
     var batteryRefreshTick by remember { mutableStateOf(0) }
     val isIgnoringBattery = remember(batteryRefreshTick) {
         val pm = context.getSystemService(PowerManager::class.java)
@@ -2400,6 +2395,7 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
+        item { ProbeSettings(settings, onProbeOptions) }
         // Routing settings
         item {
             Card(
@@ -2412,7 +2408,7 @@ private fun SettingsScreen(
 
                     SettingSwitchRow(
                         title = "首选网络恢复后重置旧连接",
-                        subtitle = "Wi-Fi 优先类应用在 Wi-Fi 稳定恢复 3 秒后，主动断开漫游备选长连接以止损流量",
+                        subtitle = "首选网络或代理稳定恢复且出站可用后，主动断开备用出口上的旧连接",
                         checked = settings.resetFallbackOnRecovery,
                         onCheckedChange = onToggleResetFallback,
                     )
@@ -2464,7 +2460,7 @@ private fun SettingsScreen(
                         icon = Icons.Rounded.Dns,
                         title = "代理远程 DNS",
                         value = formatProxyDnsLabel(settings.proxyDnsMode, settings.proxyCustomDns),
-                        note = "启用代理后生效，经代理隧道远端解析",
+                        note = "代理出站经代理隧道远端解析",
                         onClick = { showProxyDnsDialog = true },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -2554,7 +2550,7 @@ private fun SettingsScreen(
                             onClick = {
                                 val opened = runCatching {
                                     val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                        data = Uri.parse("package:${context.packageName}")
+                                        data = "package:${context.packageName}".toUri()
                                     }
                                     context.startActivity(i)
                                     true
@@ -2630,38 +2626,7 @@ private fun SettingsScreen(
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("配置备份与恢复", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "支持备份/恢复应用规则、三通道 DNS 与代理策略组；默认脱敏不含订阅令牌，绝不导出单个节点密码。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    SettingSwitchRow(
-                        title = "导出时包含订阅链接（完整迁移）",
-                        subtitle = "关闭则严格脱敏；开启后可一键迁移订阅列表（含订阅令牌，请勿公开分享）",
-                        checked = includeSubsInBackup,
-                        onCheckedChange = { includeSubsInBackup = it },
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = { onExportBackup(context, includeSubsInBackup) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("导出 JSON")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                importText = ""
-                                showImportDialog = true
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("导入 JSON")
-                        }
-                    }
+                    backupControls()
                     OutlinedButton(
                         onClick = { showResetConfirm = true },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -2778,7 +2743,7 @@ private fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "隐私边界：全部路由策略、节点凭据、策略组与订阅地址仅加密保存在本机（Android Keystore + Tink AES256-GCM），无任何远程遥测或云端上报。",
+                        "节点、订阅和策略组在本机加密保存。规则和设置保存在应用私有目录，请勿在检测网址中填写密钥。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -2790,40 +2755,11 @@ private fun SettingsScreen(
         )
     }
 
-    if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            title = { Text("导入规则备份 JSON") },
-            text = {
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    placeholder = { Text("粘贴导出的 DualRoute JSON...") },
-                    minLines = 4,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onImportBackup(importText)
-                        showImportDialog = false
-                    },
-                    enabled = importText.isNotBlank(),
-                ) { Text("导入") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text("取消") }
-            },
-        )
-    }
-
     if (showResetConfirm) {
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
             title = { Text("确认重置全部规则？") },
-            text = { Text("所有已配置的应用策略都将恢复为「系统默认」，并立即停止拦截其流量。") },
+            text = { Text("所有已配置的应用策略都将恢复为「系统默认」，运行中需重启路由生效。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -3036,8 +2972,8 @@ private fun exitLabelZh(code: String): String = when (code) {
 private fun formatBytes(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
     val kb = bytes / 1024.0
-    if (kb < 1024) return String.format("%.1f KB", kb)
+    if (kb < 1024) return String.format(java.util.Locale.getDefault(), "%.1f KB", kb)
     val mb = kb / 1024.0
-    if (mb < 1024) return String.format("%.2f MB", mb)
-    return String.format("%.2f GB", mb / 1024.0)
+    if (mb < 1024) return String.format(java.util.Locale.getDefault(), "%.2f MB", mb)
+    return String.format(java.util.Locale.getDefault(), "%.2f GB", mb / 1024.0)
 }

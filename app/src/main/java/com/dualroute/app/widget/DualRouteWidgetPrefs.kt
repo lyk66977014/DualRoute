@@ -1,6 +1,7 @@
 package com.dualroute.app.widget
 
 import android.content.Context
+import androidx.core.content.edit
 
 enum class WidgetLayoutMode(val code: Int, val labelZh: String, val descZh: String) {
     AUTO(0, "自动适应尺寸（推荐）", "4×2 展示完整 4 行；拉矮为 2 行精简尺寸时自动仅显示 Wi-Fi 与漫游行"),
@@ -39,24 +40,24 @@ object DualRouteWidgetPrefs {
     fun save(context: Context, appWidgetId: Int, prefs: WidgetRowPrefs) {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val p = "w_${appWidgetId}_"
-        sp.edit()
-            .putInt("${p}mode", prefs.mode.code)
-            .putBoolean("${p}header", prefs.showHeader)
-            .putBoolean("${p}wifi", prefs.showWifi)
-            .putBoolean("${p}cell", prefs.showCellular)
-            .putBoolean("${p}proxy", prefs.showProxy)
-            .apply()
+        sp.edit {
+            putInt("${p}mode", prefs.mode.code)
+            putBoolean("${p}header", prefs.showHeader)
+            putBoolean("${p}wifi", prefs.showWifi)
+            putBoolean("${p}cell", prefs.showCellular)
+            putBoolean("${p}proxy", prefs.showProxy)
+        }
     }
 
     fun delete(context: Context, appWidgetId: Int) {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val p = "w_${appWidgetId}_"
-        sp.edit()
-            .remove("${p}mode")
-            .remove("${p}header")
-            .remove("${p}wifi")
-            .remove("${p}cell")
-            .remove("${p}proxy")
-            .apply()
+        sp.edit {
+            remove("${p}mode")
+            remove("${p}header")
+            remove("${p}wifi")
+            remove("${p}cell")
+            remove("${p}proxy")
+        }
     }
 }

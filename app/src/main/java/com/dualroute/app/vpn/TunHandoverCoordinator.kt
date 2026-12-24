@@ -113,11 +113,16 @@ internal object TunHandoverCoordinator {
         beforeNativeStart: () -> Unit,
         startNativeEngine: (newTun: T) -> Int,
         closeTun: (oldTun: T) -> Unit,
+        reuseExisting: Boolean = false,
     ): TunHandoverOutcome<T> {
         var errorMsg: String? = null
-        var established: TunAttemptResult.Established<T>? = null
+        var established: TunAttemptResult.Established<T>? = if (reuseExisting) {
+            require(existingManaged == requestedPackages)
+            TunAttemptResult.Established(requireNotNull(existingTun), existingManaged, emptySet())
+        } else null
 
         for (excludeMulticast in attempts) {
+            if (reuseExisting) break
             when (val res = establishAttempt(excludeMulticast)) {
                 is TunAttemptResult.Established -> {
                     established = res
@@ -156,12 +161,16 @@ internal object TunHandoverCoordinator {
 
         // Transactional commit point: push prepared Native networks/DNS & UID rules ONLY AFTER
         // establish() succeeded so failed establish() never mutates active old TUN routing state.
-        beforeNativeStart()
-        val rc = startNativeEngine(established.tun)
+        val rc = try {
+            beforeNativeStart()
+            startNativeEngine(established.tun)
+        } catch (_: Exception) {
+            -3
+        }
         if (rc != 0) {
             // Android already switched routes to established.tun; close the obsolete old TUN
             // and keep established.tun open as a fail-closed blackhole to prevent default-route leaks.
-            if (existingTun != null) {
+            if (!reuseExisting && existingTun != null) {
                 closeTun(existingTun)
             }
             return TunHandoverOutcome.FailClosedBlackhole(
@@ -173,7 +182,7 @@ internal object TunHandoverCoordinator {
         }
 
         // Seamless handover complete: close the superseded old TUN only AFTER new engine is active.
-        if (existingTun != null) {
+        if (!reuseExisting && existingTun != null) {
             closeTun(existingTun)
         }
         return TunHandoverOutcome.Active(

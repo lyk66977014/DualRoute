@@ -41,9 +41,28 @@ import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyNodeConfig
 import com.dualroute.app.model.RoutingPolicyPatch
+import com.dualroute.app.model.usesCellularOutbound
+import com.dualroute.app.model.usesWifiOutbound
 import com.dualroute.app.ui.theme.policyVisualFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+internal enum class EditorNetwork(val label: String) { WIFI("Wi-Fi"), CELLULAR("移动数据 / 漫游") }
+
+internal fun List<AppNetworkPolicy>.editorNetworks(): List<EditorNetwork> {
+    if (isEmpty()) return emptyList()
+    return buildList {
+        if (this@editorNetworks.all { it.usesWifiOutbound }) add(EditorNetwork.WIFI)
+        if (this@editorNetworks.all { it.usesCellularOutbound }) add(EditorNetwork.CELLULAR)
+        if (this@editorNetworks.all { it == AppNetworkPolicy.CELLULAR_FIRST }) reverse()
+    }
+}
+
+internal fun EditorNetwork.heading(index: Int, ordered: Boolean) = when {
+    !ordered -> "$label 出站"
+    index == 0 -> "主网络 · $label"
+    else -> "备用网络 · $label"
+}
 
 private enum class RuleField { POLICY, WIFI, CELLULAR, FALLBACK }
 
@@ -66,12 +85,12 @@ internal fun RoutingRuleEditor(
     subtitle: String,
     initial: RoutingPolicyPatch,
     confirmLabel: String,
-    proxyEnabled: Boolean,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig>,
     onDismiss: () -> Unit,
     onConfirm: suspend (RoutingPolicyPatch, String?) -> Unit,
     batch: Boolean = false,
+    batchRules: List<AppRoutingRule> = emptyList(),
     initialName: String? = null,
 ) {
     var draft by remember { mutableStateOf(initial) }
@@ -86,17 +105,35 @@ internal fun RoutingRuleEditor(
     fun enable(field: RuleField, checked: Boolean) {
         fields = if (checked) fields + field else fields - field
     }
-    val patch = RoutingPolicyPatch(
-        policy = draft.policy.takeIf { includes(RuleField.POLICY) },
-        wifiOutbound = draft.wifiOutbound.takeIf { includes(RuleField.WIFI) },
-        cellularOutbound = draft.cellularOutbound.takeIf { includes(RuleField.CELLULAR) },
-        fallbackOnProxyFailure = draft.fallbackOnProxyFailure.takeIf { includes(RuleField.FALLBACK) },
+    val baseRules = if (batch) batchRules else listOf(AppRoutingRule())
+    val chosenPolicy = draft.policy.takeIf { includes(RuleField.POLICY) }
+    val selectedPolicies = baseRules.map { chosenPolicy ?: it.policy }
+    val networks = selectedPolicies.editorNetworks()
+    val showWifi = EditorNetwork.WIFI in networks
+    val showCellular = EditorNetwork.CELLULAR in networks
+    val ordered = networks.size == 2 && selectedPolicies.distinct().size == 1
+    val editWifi = showWifi && includes(RuleField.WIFI)
+    val editCellular = showCellular && includes(RuleField.CELLULAR)
+    val activePatch = RoutingPolicyPatch(
+        policy = chosenPolicy,
+        wifiOutbound = draft.wifiOutbound.takeIf { editWifi },
+        cellularOutbound = draft.cellularOutbound.takeIf { editCellular },
     )
-    val ready = !patch.isEmpty && (!full || patch.asCompleteRule() != null) &&
-        (!includes(RuleField.POLICY) || patch.policy != null) &&
-        (!includes(RuleField.WIFI) || patch.wifiOutbound != null) &&
-        (!includes(RuleField.CELLULAR) || patch.cellularOutbound != null) &&
-        (!includes(RuleField.FALLBACK) || patch.fallbackOnProxyFailure != null) &&
+    val projected = baseRules.map { activePatch.applyTo(it) }
+    val showFallback = projected.isNotEmpty() && projected.all { it.hasPreferredProxyBinding } &&
+        (!editWifi || draft.wifiOutbound != null || projected.none { it.policy == AppNetworkPolicy.WIFI_FIRST }) &&
+        (!editCellular || draft.cellularOutbound != null || projected.none { it.policy == AppNetworkPolicy.CELLULAR_FIRST })
+    val editFallback = showFallback && includes(RuleField.FALLBACK)
+    val patch = if (batch) {
+        activePatch.copy(fallbackOnProxyFailure = draft.fallbackOnProxyFailure.takeIf { editFallback })
+    } else {
+        draft
+    }
+    val ready = !patch.isEmpty && (batch || patch.asCompleteRule() != null) &&
+        (!includes(RuleField.POLICY) || chosenPolicy != null) &&
+        (!editWifi || draft.wifiOutbound != null) &&
+        (!editCellular || draft.cellularOutbound != null) &&
+        (!editFallback || draft.fallbackOnProxyFailure != null) &&
         (name == null || name!!.trim().length in 1..60)
 
     ModalBottomSheet(
@@ -122,17 +159,13 @@ internal fun RoutingRuleEditor(
                 ListItem(
                     headlineContent = { Text("完整覆盖") },
                     supportingContent = {
-                        Text(if (full) "所有选中应用将使用同一份完整策略。配置不同的字段需明确选择。"
-                        else "仅修改已勾选的项目，其余配置保留。")
+                        Text(if (full) "统一基础策略及可用选项。隐藏的配置保留各应用原值。"
+                        else "仅修改已勾选的项目。出站及回退设置须适用于所有已选应用。")
                     },
                     trailingContent = { Switch(checked = full, onCheckedChange = null) },
                     modifier = Modifier.toggleable(full, enabled = !saving, role = Role.Switch, onValueChange = { full = it }),
                 )
             }
-            if (!proxyEnabled) {
-                Text("代理功能当前关闭。保存的代理绑定将在开启代理并应用配置后使用。", style = MaterialTheme.typography.bodySmall)
-            }
-
             RuleSection("基础网络策略", full, includes(RuleField.POLICY), !saving, { enable(RuleField.POLICY, it) }) {
                 Column(Modifier.selectableGroup()) {
                     AppNetworkPolicy.entries.forEach { policy ->
@@ -151,19 +184,24 @@ internal fun RoutingRuleEditor(
                 }
             }
 
-            RuleSection("Wi-Fi 出站", full, includes(RuleField.WIFI), !saving, { enable(RuleField.WIFI, it) }) {
-                RuleOutbound("Wi-Fi 出站方式", draft.wifiOutbound, nodes, groups) {
-                    draft = draft.copy(wifiOutbound = it)
+            if (networks.size == 2 && !ordered) {
+                Text("所选应用的主备顺序不同。各应用按自己的基础策略选择主网络。", style = MaterialTheme.typography.bodySmall)
+            }
+            networks.forEachIndexed { index, network ->
+                androidx.compose.runtime.key(network) {
+                    val wifi = network == EditorNetwork.WIFI
+                    val field = if (wifi) RuleField.WIFI else RuleField.CELLULAR
+                    val heading = network.heading(index, ordered)
+                    RuleSection(heading, full, includes(field), !saving, { enable(field, it) }) {
+                        RuleOutbound(heading, if (wifi) draft.wifiOutbound else draft.cellularOutbound, nodes, groups) {
+                            draft = if (wifi) draft.copy(wifiOutbound = it) else draft.copy(cellularOutbound = it)
+                        }
+                    }
                 }
             }
-            RuleSection("移动数据 / 漫游出站", full, includes(RuleField.CELLULAR), !saving, { enable(RuleField.CELLULAR, it) }) {
-                RuleOutbound("移动数据 / 漫游出站方式", draft.cellularOutbound, nodes, groups) {
-                    draft = draft.copy(cellularOutbound = it)
-                }
-            }
-            RuleSection("代理故障回退", full, includes(RuleField.FALLBACK), !saving, { enable(RuleField.FALLBACK, it) }) {
+            if (showFallback) RuleSection("主网络代理故障时", full, editFallback, !saving, { enable(RuleField.FALLBACK, it) }) {
                 Column(Modifier.selectableGroup()) {
-                    listOf(true to "允许切换至备用网络", false to "代理不可用时阻断").forEach { (value, label) ->
+                    listOf(true to "切换至备用网络", false to "阻断联网").forEach { (value, label) ->
                         val selected = draft.fallbackOnProxyFailure == value
                         ListItem(
                             headlineContent = { Text(label) },
@@ -174,12 +212,23 @@ internal fun RoutingRuleEditor(
                         )
                     }
                 }
-                Text("此设置用于优先策略的代理故障。网络恢复后的回切使用全局设置。", style = MaterialTheme.typography.bodySmall)
+                Text("主网络在线且代理故障时，允许切换需先等待全局设定的时间。主网络断开时直接尝试备用网络。", style = MaterialTheme.typography.bodySmall)
+            }
+            if (ordered && !showFallback && projected.all {
+                    val primary = if (networks.first() == EditorNetwork.WIFI) it.wifiOutbound else it.cellularOutbound
+                    val backup = if (networks.last() == EditorNetwork.WIFI) it.wifiOutbound else it.cellularOutbound
+                    primary.type == OutboundType.DIRECT && backup.type == OutboundType.PROXY
+                } && (!editWifi || draft.wifiOutbound != null) && (!editCellular || draft.cellularOutbound != null)) {
+                Text("主网络断开时尝试备用网络的代理。备用代理全部不可用时阻断联网。", style = MaterialTheme.typography.bodySmall)
             }
             if (patch.policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
                 Text("系统默认会暂停接管。已保存的出站和回退设置可供后续切回时使用。", style = MaterialTheme.typography.bodySmall)
             }
-            if (patch.hasUnavailableReference(known)) InvalidProxyBindingNote()
+            if (RoutingPolicyPatch(
+                    wifiOutbound = draft.wifiOutbound.takeIf { editWifi },
+                    cellularOutbound = draft.cellularOutbound.takeIf { editCellular },
+                ).hasUnavailableReference(known)
+            ) InvalidProxyBindingNote()
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {

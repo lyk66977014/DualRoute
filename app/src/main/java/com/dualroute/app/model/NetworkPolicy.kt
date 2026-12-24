@@ -34,14 +34,14 @@ enum class AppNetworkPolicy(
         code = 3,
         labelZh = "Wi-Fi 优先",
         shortZh = "Wi-Fi 优先",
-        descriptionZh = "优先走 Wi-Fi，断网自动回退移动数据，恢复 3 秒后切回",
+        descriptionZh = "优先走 Wi-Fi，Wi-Fi 不可用时可回退移动数据",
         needsCellularKeepAlive = true,
     ),
     CELLULAR_FIRST(
         code = 4,
         labelZh = "移动数据优先",
         shortZh = "数据优先",
-        descriptionZh = "优先走移动数据，断网自动回退 Wi-Fi，恢复 3 秒后切回",
+        descriptionZh = "优先走移动数据，移动数据不可用时可回退 Wi-Fi",
         needsCellularKeepAlive = true,
     ),
     BLOCK_ALL(
@@ -230,6 +230,16 @@ enum class ProxyProtocol(
     }
 }
 
+internal fun ProxyProtocol.acceptsSecurity(value: String): Boolean {
+    val mode = value.trim().lowercase()
+    return when (this) {
+        ProxyProtocol.HTTP -> mode in setOf("none", "tls")
+        ProxyProtocol.SOCKS5 -> mode == "none"
+        ProxyProtocol.HYSTERIA2 -> mode == "tls" || mode == "none" // transport always enables TLS
+        else -> mode in setOf("none", "tls", "reality")
+    }
+}
+
 data class ProxyNodeConfig(
     val id: String,
     val name: String,
@@ -328,23 +338,22 @@ data class ProxyHealthUi(
 )
 
 const val PROXY_GROUP_REF_PREFIX = "group:"
-const val DEFAULT_URL_TEST_URL = "http://cp.cloudflare.com/generate_204"
-const val DEFAULT_URL_TEST_TOLERANCE_MS = 50
-const val DEFAULT_URL_TEST_INTERVAL_SEC = 0
+const val DEFAULT_URL_TEST_URL = "https://cp.cloudflare.com/generate_204"
+const val DEFAULT_URL_TEST_TOLERANCE_MS = 100
+const val DEFAULT_URL_TEST_INTERVAL_SEC = 300
 
-val URL_TEST_URL_PRESETS: List<Pair<String, String>> = listOf(
-    "Cloudflare 204" to "http://cp.cloudflare.com/generate_204",
-    "Google HTTPS" to "https://www.gstatic.com/generate_204",
-    "Google HTTP" to "http://www.gstatic.com/generate_204",
-    "Apple 200" to "http://captive.apple.com/hotspot-detect.html",
+val URL_TEST_URL_PRESETS = listOf(
+    "Cloudflare" to DEFAULT_URL_TEST_URL,
+    "Google" to "https://www.google.com/generate_204",
+    "Google Connectivity" to "https://connectivitycheck.gstatic.com/generate_204",
 )
+val URL_TEST_INTERVAL_OPTIONS = listOf("3 分钟" to 180, "5 分钟" to 300, "10 分钟" to 600)
 
-val URL_TEST_INTERVAL_OPTIONS: List<Pair<String, Int>> = listOf(
-    "仅手动" to 0,
-    "3 分钟" to 180,
-    "5 分钟" to 300,
-    "10 分钟" to 600,
-)
+fun validProbeUrl(value: String) = runCatching {
+    val uri = java.net.URI(value)
+    uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() &&
+        uri.userInfo == null && uri.fragment == null && (uri.port == -1 || uri.port in 1..65535)
+}.getOrDefault(false)
 
 enum class ProxyGroupMode(
     val key: String,
@@ -407,7 +416,7 @@ fun resolveGroupNodeIds(
     nodes: List<ProxyNodeConfig>,
     nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
     currentPrimaryId: String? = null,
-    maxAutoNodes: Int = 8,
+    maxAutoNodes: Int = Int.MAX_VALUE,
 ): List<String> {
     val nodeById = nodes.associateBy { it.id }
     if (group.mode == ProxyGroupMode.MANUAL) {
@@ -562,6 +571,9 @@ fun expandOutboundRef(
 data class OutboundRef(
     val type: OutboundType = OutboundType.DIRECT,
     val nodeIds: List<String> = emptyList(),
+    // Runtime only. Preserve the selected group identity after expansion.
+    val binding: String = "",
+    val autoGroup: Boolean = false,
 )
 
 data class AppRoutingRule(
@@ -572,7 +584,26 @@ data class AppRoutingRule(
 ) {
     val hasProxyOutbound: Boolean
         get() = wifiOutbound.type == OutboundType.PROXY || cellularOutbound.type == OutboundType.PROXY
+
+    val hasPreferredProxyBinding: Boolean
+        get() = when (policy) {
+            AppNetworkPolicy.WIFI_FIRST -> wifiOutbound
+            AppNetworkPolicy.CELLULAR_FIRST -> cellularOutbound
+            else -> null
+        }?.let { it.type == OutboundType.PROXY && it.nodeIds.isNotEmpty() } == true
+
+    fun effectiveOutboundConfig() = copy(
+        wifiOutbound = if (policy.usesWifiOutbound) wifiOutbound else OutboundRef(),
+        cellularOutbound = if (policy.usesCellularOutbound) cellularOutbound else OutboundRef(),
+        fallbackOnProxyFailure = hasPreferredProxyBinding && fallbackOnProxyFailure,
+    )
 }
+
+internal val AppNetworkPolicy.usesWifiOutbound: Boolean
+    get() = this == AppNetworkPolicy.WIFI_ONLY || this == AppNetworkPolicy.WIFI_FIRST || this == AppNetworkPolicy.CELLULAR_FIRST
+
+internal val AppNetworkPolicy.usesCellularOutbound: Boolean
+    get() = this == AppNetworkPolicy.CELLULAR_ONLY || this == AppNetworkPolicy.CELLULAR_FIRST || this == AppNetworkPolicy.WIFI_FIRST
 
 enum class PhysicalLinkState(val labelZh: String) {
     UNAVAILABLE("未连接"),
@@ -666,12 +697,15 @@ data class EngineStatsUi(
     val uidUnresolved: Long = 0,
     val dnsWifiCount: Long = 0,
     val dnsCellCount: Long = 0,
+    val groupActivity: Map<String, Long> = emptyMap(),
     val uidStats: Map<Int, UidTrafficStatsUi> = emptyMap(),
     val nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
     val recentEvents: List<RouteEventUi> = emptyList(),
 )
 
 data class InstalledAppItem(
+    val sharedCount: Int = 1,
+    val sharedConflict: Boolean = false,
     val packageName: String,
     val label: String,
     val uid: Int,

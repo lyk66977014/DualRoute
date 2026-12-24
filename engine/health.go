@@ -45,21 +45,29 @@ type ProxyHealthSnapshot struct {
 }
 
 type healthEntry struct {
-	state         string
-	failStreak    int
-	lastFailAt    time.Time
-	latencyMs     int64
-	lastError     string
-	lastCheckedAt int64
-	exitIPv4      string
-	exitIPv6      string
-	exitLoc       string
-	hasV4         bool
-	hasV6         bool
-	exitChecked   bool
-	backoffSec    int
-	probing       bool
-	recoverCancel context.CancelFunc
+	// This path cannot be probed until the peer's address family returns.
+	familyDown                            bool
+	paused                                *pendingRecovery
+	catalogOnly                           bool
+	failedSince, confirmedAt, lastTraffic time.Time
+	confirmCancel                         context.CancelFunc
+	state                                 string
+	failStreak                            int
+	lastResetAt                           time.Time
+	resetStreak                           int
+	lastFailAt                            time.Time
+	latencyMs                             int64
+	lastError                             string
+	lastCheckedAt                         int64
+	exitIPv4                              string
+	exitIPv6                              string
+	exitLoc                               string
+	hasV4                                 bool
+	hasV6                                 bool
+	exitChecked                           bool
+	backoffSec                            int
+	probing                               bool
+	recoverCancel                         context.CancelFunc
 }
 
 type proxyExitInfo struct {
@@ -92,6 +100,8 @@ func fetchCloudflareTraceViaOutbound(ctx context.Context, phys PhysicalDialer, o
 		return "", "", false
 	}
 	defer conn.Close()
+	stopClose := context.AfterFunc(tctx, func() { _ = conn.Close() })
+	defer stopClose()
 	if dl, ok := tctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -165,8 +175,16 @@ func probeProxyDualStackExit(ctx context.Context, phys PhysicalDialer, ob Outbou
 }
 
 type PathHealthMonitor struct {
+	notify            func(PathHealthKey, *healthEntry, bool)
+	pending           map[PathHealthKey]*scheduledRecovery
+	timer             *time.Timer
+	wakeup            time.Time
+	busy              int
+	groups            map[PathHealthKey][]*groupDemand
+	recoverySlots     chan struct{}
 	mu                sync.Mutex
 	entries           map[PathHealthKey]*healthEntry
+	fallbackWait      time.Duration
 	failWindow        time.Duration
 	stabilizeDuration time.Duration
 	backoffSteps      []int
@@ -179,6 +197,7 @@ func NewPathHealthMonitor(
 	onRecovered func(kind NetKind, nodeID string),
 ) *PathHealthMonitor {
 	return &PathHealthMonitor{
+		recoverySlots:     make(chan struct{}, maxProxyProbeConcurrency),
 		entries:           make(map[PathHealthKey]*healthEntry),
 		failWindow:        8 * time.Second,
 		stabilizeDuration: 3 * time.Second,
@@ -209,22 +228,6 @@ func (m *PathHealthMonitor) IsHealthy(kind NetKind, nodeID string) bool {
 	return e.state == HealthHealthy || e.state == HealthDegraded
 }
 
-func (m *PathHealthMonitor) ReportSuccess(kind NetKind, nodeID string, rttMs int64) {
-	k := PathHealthKey{Kind: kind, NodeID: nodeID}
-	m.mu.Lock()
-	e := m.getOrCreateLocked(k)
-	if e.state == HealthHealthy || e.state == HealthDegraded {
-		e.state = HealthHealthy
-		e.failStreak = 0
-		e.lastError = ""
-		if rttMs >= 0 {
-			e.latencyMs = rttMs
-		}
-		e.lastCheckedAt = time.Now().UnixMilli()
-	}
-	m.mu.Unlock()
-}
-
 func (m *PathHealthMonitor) ReportProxyFailure(
 	kind NetKind,
 	nodeID string,
@@ -233,161 +236,227 @@ func (m *PathHealthMonitor) ReportProxyFailure(
 	errMsg string,
 	physProvider func(NetKind) (PhysicalDialer, bool),
 ) {
-	k := PathHealthKey{Kind: kind, NodeID: nodeID}
+	m.failure(PathHealthKey{kind, nodeID}, nil, phys, ob, errMsg, physProvider)
+}
+
+func (m *PathHealthMonitor) failure(k PathHealthKey, expected *healthEntry, phys PhysicalDialer, ob Outbound, errMsg string, physProvider func(NetKind) (PhysicalDialer, bool)) {
 	now := time.Now()
+	var ctx context.Context
 	shouldProbe := false
 
 	m.mu.Lock()
-	e := m.getOrCreateLocked(k)
-	if now.Sub(e.lastFailAt) > m.failWindow {
-		e.failStreak = 0
+	if expected != nil && m.entries[k] != expected {
+		m.mu.Unlock()
+		return
 	}
-	e.failStreak++
-	e.lastFailAt = now
+	e := m.getOrCreateLocked(k)
+	if e.state != HealthHealthy || e.probing {
+		m.mu.Unlock()
+		return
+	}
+	// A normal first reply on a second stream must not erase an earlier abrupt reset.
+	streak, last := &e.failStreak, &e.lastFailAt
+	if errMsg == "stream_reset" {
+		streak, last = &e.resetStreak, &e.lastResetAt
+	}
+	if now.Sub(*last) > m.failWindow {
+		*streak = 0
+	}
+	(*streak)++
+	*last = now
 	e.lastError = errMsg
-	if e.state == HealthHealthy && e.failStreak >= 2 && !e.probing {
+	if *streak >= 2 {
+		e.resetStreak = 0
 		e.state = HealthDegraded
 		e.probing = true
+		ctx, e.confirmCancel = context.WithCancel(context.Background())
 		shouldProbe = true
 	}
 	m.mu.Unlock()
 
 	if shouldProbe {
-		go m.runConfirmProbe(k, phys, ob, physProvider)
+		go m.runConfirmProbe(ctx, k, phys, ob, physProvider, e)
 	}
 }
 
-func (m *PathHealthMonitor) runConfirmProbe(
+func (m *PathHealthMonitor) runConfirmProbe(ctx context.Context,
 	k PathHealthKey,
 	phys PhysicalDialer,
 	ob Outbound,
 	physProvider func(NetKind) (PhysicalDialer, bool),
+	expected *healthEntry,
 ) {
 	t0 := time.Now()
-	err := ob.Probe(context.Background(), phys)
+	err := ob.Probe(ctx, phys)
 	rtt := time.Since(t0).Milliseconds()
 	nowMs := time.Now().UnixMilli()
 
 	becameUnhealthy := false
 	m.mu.Lock()
-	e := m.getOrCreateLocked(k)
+	e := m.entries[k]
+	if e != expected || ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	e.confirmCancel()
+	e.confirmCancel = nil
 	e.probing = false
 	e.lastCheckedAt = nowMs
-	if err == nil {
+	if err == nil || e.lastTraffic.After(t0) {
 		e.state = HealthHealthy
 		e.failStreak = 0
 		e.latencyMs = rtt
 		e.lastError = ""
 		e.backoffSec = 0
 	} else {
+		e.failedSince = time.Now()
+		e.confirmedAt = e.failedSince
 		e.state = HealthUnhealthy
 		e.lastError = err.Error()
 		e.backoffSec = 0
 		becameUnhealthy = true
-		if e.recoverCancel == nil {
-			ctx, cancel := context.WithCancel(context.Background())
-			e.recoverCancel = cancel
-			go m.recoveryLoop(ctx, k, ob, physProvider)
-		}
+		m.queueRecoveryLocked(k, e, ob, physProvider)
 	}
 	m.mu.Unlock()
 
-	if becameUnhealthy && m.onBecameUnhealthy != nil {
-		logWarn("Proxy path UNHEALTHY: " + k.PathKey() + " err=" + err.Error())
-		m.onBecameUnhealthy(k.Kind, k.NodeID)
+	if becameUnhealthy {
+		m.changed(k, e, false)
 	}
 }
 
-func (m *PathHealthMonitor) recoveryLoop(
-	ctx context.Context,
-	k PathHealthKey,
-	ob Outbound,
-	physProvider func(NetKind) (PhysicalDialer, bool),
-) {
-	step := 0
-	for {
-		waitSec := m.backoffSteps[step]
-		if step < len(m.backoffSteps)-1 {
-			step++
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Duration(waitSec) * time.Second):
-		}
-
-		phys, ok := physProvider(k.Kind)
-		if !ok || phys.NetHandle() == 0 {
-			continue
-		}
-
-		t0 := time.Now()
-		if err := ob.Probe(ctx, phys); err != nil {
-			m.mu.Lock()
-			if e := m.entries[k]; e != nil {
-				e.lastError = err.Error()
-				e.lastCheckedAt = time.Now().UnixMilli()
-			}
-			m.mu.Unlock()
-			continue
-		}
-
-		// First probe succeeded -> enter RECOVERING and wait stabilizeDuration before confirming.
-		m.mu.Lock()
-		if e := m.entries[k]; e != nil {
-			e.state = HealthRecovering
-			e.latencyMs = time.Since(t0).Milliseconds()
-			e.lastError = ""
-			e.lastCheckedAt = time.Now().UnixMilli()
-		}
-		m.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(m.stabilizeDuration):
-		}
-
-		phys2, ok2 := physProvider(k.Kind)
-		if !ok2 || phys2.NetHandle() == 0 {
-			m.mu.Lock()
-			if e := m.entries[k]; e != nil {
-				e.state = HealthUnhealthy
-			}
-			m.mu.Unlock()
-			continue
-		}
-
-		t1 := time.Now()
-		if err2 := ob.Probe(ctx, phys2); err2 != nil {
-			m.mu.Lock()
-			if e := m.entries[k]; e != nil {
-				e.state = HealthUnhealthy
-				e.lastError = err2.Error()
-				e.lastCheckedAt = time.Now().UnixMilli()
-			}
-			m.mu.Unlock()
-			continue
-		}
-
-		// Confirmed healthy!
-		m.mu.Lock()
-		if e := m.entries[k]; e != nil {
-			e.state = HealthHealthy
-			e.failStreak = 0
-			e.latencyMs = time.Since(t1).Milliseconds()
-			e.lastError = ""
-			e.lastCheckedAt = time.Now().UnixMilli()
-			e.recoverCancel = nil
-		}
-		m.mu.Unlock()
-
-		logInfo("Proxy path RECOVERED (stabilized): " + k.PathKey())
-		if m.onRecovered != nil {
-			m.onRecovered(k.Kind, k.NodeID)
-		}
+func (m *PathHealthMonitor) changed(k PathHealthKey, e *healthEntry, healthy bool) {
+	if m.notify != nil {
+		m.notify(k, e, healthy)
 		return
 	}
+	cb := m.onBecameUnhealthy
+	if healthy {
+		cb = m.onRecovered
+	}
+	if cb != nil {
+		cb(k.Kind, k.NodeID)
+	}
+}
+
+func (m *PathHealthMonitor) recoveryProbe(ctx context.Context, ob Outbound, phys PhysicalDialer) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.recoverySlots <- struct{}{}:
+	}
+	defer func() { <-m.recoverySlots }()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return ob.Probe(ctx, phys)
+}
+
+func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey, ob Outbound,
+	physProvider func(NetKind) (PhysicalDialer, bool), expected *healthEntry) bool {
+	m.mu.Lock()
+	if ctx.Err() != nil || m.entries[k] != expected {
+		m.mu.Unlock()
+		return false
+	}
+	if e := m.entries[k]; e != nil && !m.needsRecoveryLocked(k) {
+		e.recoverCancel = nil
+		e.paused = &pendingRecovery{ob, physProvider}
+		m.mu.Unlock()
+		return false
+	}
+	m.mu.Unlock()
+	phys, ok := physProvider(k.Kind)
+	if !ok || phys.NetHandle() == 0 {
+		return true
+	}
+
+	t0 := time.Now()
+	if err := m.recoveryProbe(ctx, ob, phys); err != nil {
+		m.mu.Lock()
+		if ctx.Err() != nil || m.entries[k] != expected {
+			m.mu.Unlock()
+			return false
+		}
+		if e := m.entries[k]; e != nil {
+			e.confirmedAt = time.Now()
+			e.lastError = err.Error()
+			e.lastCheckedAt = time.Now().UnixMilli()
+		}
+		m.mu.Unlock()
+		return true
+	}
+
+	// First probe succeeded -> enter RECOVERING and wait stabilizeDuration before confirming.
+	m.mu.Lock()
+	if ctx.Err() != nil || m.entries[k] != expected {
+		m.mu.Unlock()
+		return false
+	}
+	if e := m.entries[k]; e != nil {
+		e.state = HealthRecovering
+		e.latencyMs = time.Since(t0).Milliseconds()
+		e.lastError = ""
+		e.lastCheckedAt = time.Now().UnixMilli()
+	}
+	m.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(m.stabilizeDuration):
+	}
+
+	phys2, ok2 := physProvider(k.Kind)
+	if !ok2 || phys2.NetHandle() != phys.NetHandle() || phys2.NetHandle() == 0 {
+		m.mu.Lock()
+		if ctx.Err() != nil || m.entries[k] != expected {
+			m.mu.Unlock()
+			return false
+		}
+		if e := m.entries[k]; e != nil {
+			e.state = HealthUnhealthy
+		}
+		m.mu.Unlock()
+		return true
+	}
+
+	t1 := time.Now()
+	if err2 := m.recoveryProbe(ctx, ob, phys2); err2 != nil {
+		m.mu.Lock()
+		if ctx.Err() != nil || m.entries[k] != expected {
+			m.mu.Unlock()
+			return false
+		}
+		if e := m.entries[k]; e != nil {
+			e.state = HealthUnhealthy
+			e.confirmedAt = time.Now()
+			e.lastError = err2.Error()
+			e.lastCheckedAt = time.Now().UnixMilli()
+		}
+		m.mu.Unlock()
+		return true
+	}
+
+	// Confirmed healthy!
+	m.mu.Lock()
+	if ctx.Err() != nil || m.entries[k] != expected {
+		m.mu.Unlock()
+		return false
+	}
+	if e := m.entries[k]; e != nil {
+		e.failedSince = time.Time{}
+		e.state = HealthHealthy
+		e.failStreak = 0
+		e.latencyMs = time.Since(t1).Milliseconds()
+		e.lastError = ""
+		e.lastCheckedAt = time.Now().UnixMilli()
+		e.recoverCancel = nil
+	}
+	m.mu.Unlock()
+
+	logInfo("Proxy path RECOVERED (stabilized): " + string(k.Kind))
+	m.changed(k, expected, true)
+	return false
 }
 
 // ProbeNow executes an immediate user-triggered health check for a bound (kind, nodeID),
@@ -413,17 +482,64 @@ func (m *PathHealthMonitor) ProbeNode(
 	physProvider func(NetKind) (PhysicalDialer, bool),
 	startRecoveryOnFail bool,
 ) {
+	m.probeContext(context.Background(), kind, nodeID, phys, ob, physProvider, startRecoveryOnFail, true)
+}
+
+func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, nodeID string, phys PhysicalDialer, ob Outbound, physProvider func(NetKind) (PhysicalDialer, bool), startRecoveryOnFail, immediate bool) {
 	k := PathHealthKey{Kind: kind, NodeID: nodeID}
+	m.mu.Lock()
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	expected := m.getOrCreateLocked(k)
+	if expected.familyDown || expected.probing || (expected.recoverCancel != nil && !immediate) {
+		m.mu.Unlock()
+		return
+	}
+	expected.catalogOnly = !startRecoveryOnFail
+	reconfirm := expected.recoverCancel != nil || expected.paused != nil
+	expected.paused = nil
+	if expected.recoverCancel != nil {
+		expected.recoverCancel()
+		expected.recoverCancel = nil
+	}
+	expected.probing = true
+	m.mu.Unlock()
 	t0 := time.Now()
-	err := ob.Probe(context.Background(), phys)
+	err := ob.Probe(ctx, phys)
+	if err == nil && reconfirm {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(m.stabilizeDuration):
+			if current, ok := physProvider(kind); ok && current.NetHandle() == phys.NetHandle() {
+				t0 = time.Now()
+				err = ob.Probe(ctx, current)
+			} else {
+				err = context.Canceled
+			}
+		}
+	}
 	rtt := time.Since(t0).Milliseconds()
 	nowMs := time.Now().UnixMilli()
-
 	becameUnhealthy := false
 	becameHealthy := false
 
 	m.mu.Lock()
-	e := m.getOrCreateLocked(k)
+	if m.entries[k] != expected {
+		m.mu.Unlock()
+		return
+	}
+	expected.probing = false
+	if ctx.Err() != nil && reconfirm && startRecoveryOnFail {
+		m.queueRecoveryLocked(k, expected, ob, physProvider)
+	}
+	if ctx.Err() != nil || (!reconfirm && err != nil && expected.lastTraffic.After(t0)) {
+		m.mu.Unlock()
+		return
+	}
+	e := expected
 	prevState := e.state
 	e.lastCheckedAt = nowMs
 	if err == nil {
@@ -440,6 +556,10 @@ func (m *PathHealthMonitor) ProbeNode(
 		}
 	} else {
 		e.state = HealthUnhealthy
+		if !reconfirm {
+			e.failedSince = time.Now()
+		}
+		e.confirmedAt = time.Now()
 		e.lastError = err.Error()
 		e.hasV4 = false
 		e.hasV6 = false
@@ -447,20 +567,18 @@ func (m *PathHealthMonitor) ProbeNode(
 		if prevState != HealthUnhealthy {
 			becameUnhealthy = true
 		}
-		if startRecoveryOnFail && e.recoverCancel == nil {
-			ctx, cancel := context.WithCancel(context.Background())
-			e.recoverCancel = cancel
-			go m.recoveryLoop(ctx, k, ob, physProvider)
+		if startRecoveryOnFail {
+			m.queueRecoveryLocked(k, e, ob, physProvider)
 		}
 	}
 	m.mu.Unlock()
 
 	// For active/bound nodes that pass probe, also inspect true IPv4/IPv6 exit reachability & exit IP.
-	if err == nil && startRecoveryOnFail {
-		ex := probeProxyDualStackExit(context.Background(), phys, ob)
+	if err == nil && startRecoveryOnFail && immediate && ob != defaultDirectOutbound {
+		ex := probeProxyDualStackExit(ctx, phys, ob)
 		if ex.hasV4 || ex.hasV6 {
 			m.mu.Lock()
-			if e2 := m.entries[k]; e2 != nil {
+			if e2 := m.entries[k]; e2 == e && ctx.Err() == nil {
 				e2.exitIPv4 = ex.exitIPv4
 				e2.exitIPv6 = ex.exitIPv6
 				e2.exitLoc = ex.exitLoc
@@ -472,11 +590,11 @@ func (m *PathHealthMonitor) ProbeNode(
 		}
 	}
 
-	if startRecoveryOnFail && becameUnhealthy && m.onBecameUnhealthy != nil {
-		m.onBecameUnhealthy(k.Kind, k.NodeID)
+	if ctx.Err() != nil {
+		return
 	}
-	if startRecoveryOnFail && becameHealthy && m.onRecovered != nil {
-		m.onRecovered(k.Kind, k.NodeID)
+	if startRecoveryOnFail && (becameUnhealthy || becameHealthy) {
+		m.changed(k, e, becameHealthy)
 	}
 }
 
@@ -485,6 +603,9 @@ func (m *PathHealthMonitor) Prune(activeNodeIDs map[string]bool) {
 	defer m.mu.Unlock()
 	for k, e := range m.entries {
 		if !activeNodeIDs[k.NodeID] {
+			if e.confirmCancel != nil {
+				e.confirmCancel()
+			}
 			if e.recoverCancel != nil {
 				e.recoverCancel()
 			}
@@ -495,8 +616,14 @@ func (m *PathHealthMonitor) Prune(activeNodeIDs map[string]bool) {
 
 func (m *PathHealthMonitor) StopAll() {
 	m.mu.Lock()
+	m.groups = nil
+	m.pending = nil
+	m.armLocked(time.Time{})
 	defer m.mu.Unlock()
 	for _, e := range m.entries {
+		if e.confirmCancel != nil {
+			e.confirmCancel()
+		}
 		if e.recoverCancel != nil {
 			e.recoverCancel()
 			e.recoverCancel = nil

@@ -29,7 +29,7 @@ const (
 	socks5AtypV6     = 0x04
 
 	proxyProbeTimeout = 6000 * time.Millisecond
-	defaultProbeURL   = "http://cp.cloudflare.com/generate_204"
+	defaultProbeURL   = "https://cp.cloudflare.com/generate_204"
 )
 
 var (
@@ -99,6 +99,12 @@ func (s *Socks5Outbound) dialAndAuth(ctx context.Context, phys PhysicalDialer) (
 		return nil, nil, wrapProxyTransportError(fmt.Errorf("dial socks5 %s: %w", proxyAddr, err))
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, nil, ctx.Err()
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
@@ -111,6 +117,10 @@ func (s *Socks5Outbound) dialAndAuth(ctx context.Context, phys PhysicalDialer) (
 		greet = []byte{socks5Version, 2, socks5AuthNo, socks5AuthUP}
 	} else {
 		greet = []byte{socks5Version, 1, socks5AuthNo}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
 	}
 	if _, err := conn.Write(greet); err != nil {
 		_ = conn.Close()
@@ -144,6 +154,10 @@ func (s *Socks5Outbound) dialAndAuth(ctx context.Context, phys PhysicalDialer) (
 		req = append(req, s.username...)
 		req = append(req, byte(len(s.password)))
 		req = append(req, s.password...)
+		if err := ctx.Err(); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
 		if _, err := conn.Write(req); err != nil {
 			_ = conn.Close()
 			return nil, nil, wrapProxyTransportError(fmt.Errorf("socks5 auth write: %w", err))
@@ -162,6 +176,10 @@ func (s *Socks5Outbound) dialAndAuth(ctx context.Context, phys PhysicalDialer) (
 		return nil, nil, wrapProxyTransportError(fmt.Errorf("socks5 unsupported auth method: %d", choice[1]))
 	}
 
+	if !stop() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, nil, ctx.Err()
+	}
 	return conn, proxyIP, nil
 }
 
@@ -239,6 +257,12 @@ func (s *Socks5Outbound) DialTCP(ctx context.Context, phys PhysicalDialer, targe
 		return nil, err
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	addrBytes, err := encodeSocks5Addr(target)
 	if err != nil {
 		_ = conn.Close()
@@ -247,6 +271,10 @@ func (s *Socks5Outbound) DialTCP(ctx context.Context, phys PhysicalDialer, targe
 	req := make([]byte, 0, 3+len(addrBytes))
 	req = append(req, socks5Version, socks5CmdConnect, 0x00)
 	req = append(req, addrBytes...)
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	if _, err := conn.Write(req); err != nil {
 		_ = conn.Close()
 		return nil, wrapProxyTransportError(fmt.Errorf("socks5 connect write: %w", err))
@@ -265,15 +293,19 @@ func (s *Socks5Outbound) DialTCP(ctx context.Context, phys PhysicalDialer, targe
 		}
 		return nil, fmt.Errorf("socks5 target unreachable (rep=0x%02x)", rep)
 	}
+	if !stop() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
 type socks5UDPConn struct {
-	ctrl       net.Conn
-	pkt        net.PacketConn
-	relayAddr  *net.UDPAddr
-	targetHdr  []byte
+	ctrl      net.Conn
+	pkt       net.PacketConn
+	relayAddr *net.UDPAddr
+	targetHdr []byte
 }
 
 func (c *socks5UDPConn) Read(b []byte) (int, error) {
@@ -336,7 +368,17 @@ func (s *Socks5Outbound) DialUDP(ctx context.Context, phys PhysicalDialer, targe
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = ctrl.Close() })
+	defer stop()
+	if ctx.Err() != nil {
+		_ = ctrl.Close()
+		return nil, ctx.Err()
+	}
 	req := []byte{socks5Version, socks5CmdUdpAsc, 0x00, socks5AtypV4, 0, 0, 0, 0, 0, 0}
+	if err := ctx.Err(); err != nil {
+		_ = ctrl.Close()
+		return nil, err
+	}
 	if _, err := ctrl.Write(req); err != nil {
 		_ = ctrl.Close()
 		return nil, wrapProxyTransportError(fmt.Errorf("socks5 udp associate write: %w", err))
@@ -371,6 +413,11 @@ func (s *Socks5Outbound) DialUDP(ctx context.Context, phys PhysicalDialer, targe
 		_ = ctrl.Close()
 		return nil, err
 	}
+	if !stop() || ctx.Err() != nil {
+		_ = ctrl.Close()
+		_ = pkt.Close()
+		return nil, ctx.Err()
+	}
 	return &socks5UDPConn{
 		ctrl:      ctrl,
 		pkt:       pkt,
@@ -389,7 +436,10 @@ func probeHttp204ViaOutbound(ctx context.Context, ob Outbound, phys PhysicalDial
 	pctx, cancel := context.WithTimeout(ctx, proxyProbeTimeout)
 	defer cancel()
 
-	rawURL := GetProbeURL()
+	rawURL, _ := ctx.Value(scopedProbeURL{}).(string)
+	if rawURL == "" {
+		rawURL = GetProbeURL()
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		u, _ = url.Parse(defaultProbeURL)
@@ -418,6 +468,11 @@ func probeHttp204ViaOutbound(ctx context.Context, ob Outbound, phys PhysicalDial
 		return err
 	}
 	defer conn.Close()
+	if err := pctx.Err(); err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(pctx, func() { _ = conn.Close() })
+	defer stopClose()
 	if dl, ok := pctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}

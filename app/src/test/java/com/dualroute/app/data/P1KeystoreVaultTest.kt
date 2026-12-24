@@ -102,6 +102,26 @@ class P1KeystoreVaultTest {
     )
 
     @Test
+    fun idleCacheReleasePreservesEncryptedCatalogAndAppliedSnapshot() = runBlocking {
+        val store = ProxyNodeStore(tempDir.newFolder("idle"), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            onLogWarn = {}, onLogError = {})
+        store.saveNode(sampleNode())
+        store.saveGroup(sampleGroup())
+        store.saveSubscription(sampleSub())
+        val snapshot = store.currentNodes()
+        val revision = store.catalogRevision
+        store.releaseIdleCatalog()
+        assertTrue(store.nodesFlow.value.isEmpty())
+        assertTrue(store.groupsFlow.value.isEmpty())
+        assertTrue(store.subscriptionsFlow.value.isEmpty())
+        assertEquals(revision, store.catalogRevision)
+        assertEquals(listOf(sampleNode()), snapshot)
+        assertEquals(snapshot, store.currentNodes())
+        assertEquals(listOf(sampleGroup()), store.currentGroups())
+        assertEquals(listOf(sampleSub()), store.currentSubscriptions())
+    }
+
+    @Test
     fun keyUnavailable_preservesExistingFiles_blocksWrites_failsClosed_andRecoversOnRetry() = runBlocking {
         val dir = tempDir.newFolder("vault_key_unavail")
         val backend = ControllableBackend()
@@ -352,5 +372,182 @@ class P1KeystoreVaultTest {
         } catch (_: ProxyStoreLockedException) {
             // expected
         }
+    }
+    private fun prefs(): PolicyStore {
+        val memory = object : androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> {
+            override val data = kotlinx.coroutines.flow.MutableStateFlow(androidx.datastore.preferences.core.emptyPreferences())
+            override suspend fun updateData(transform: suspend (androidx.datastore.preferences.core.Preferences) ->
+                androidx.datastore.preferences.core.Preferences) = transform(data.value).also { data.value = it }
+        }
+        return PolicyStore(memory)
+    }
+
+    @Test
+    fun portableRestorePreservesIdentitiesAcrossDifferentLocalKeys() = runBlocking {
+        val src = prefs()
+        val dst = prefs()
+        val a = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            policies = src, onLogWarn = {}, onLogError = {})
+        val folder = tempDir.newFolder()
+        fun target() = ProxyNodeStore(folder, ControllableBackend(FakeAead(42)), ProxyNodeStore.StoreRuntimeState(),
+            policies = dst, onLogWarn = {}, onLogError = {})
+        val group = sampleGroup().copy(nodeIds = listOf("n2","n1"))
+        a.saveNode(sampleNode().copy(password = "dummy-pass"))
+        a.saveNode(sampleNode("n2"))
+        a.saveGroup(group)
+        a.saveSubscription(sampleSub())
+        val rule = com.dualroute.app.model.AppRoutingRule(com.dualroute.app.model.AppNetworkPolicy.WIFI_FIRST,
+            OutboundRef(OutboundType.PROXY, listOf(group.refId)), OutboundRef(OutboundType.PROXY, listOf("n1")), false)
+        src.setRule("example.app", rule)
+        src.saveRoutingTemplate(null, "example", rule)
+        val pass = "local fixture".toCharArray()
+        val file = a.exportPortable(pass)
+        assertFalse(String(file).contains("dummy-pass"))
+        val b = target()
+        b.saveNode(sampleNode("old"))
+        assertTrue(runCatching { b.restorePortable(file, "incorrect".toCharArray()) }.isFailure)
+        val broken = file.clone()
+        broken[broken.lastIndex] = (broken.last().toInt() xor 1).toByte()
+        assertTrue(runCatching { b.restorePortable(broken, pass) }.isFailure)
+        assertEquals("old", target().currentNodes().single().id)
+        assertEquals(0, b.restorePortable(file, pass).unresolvedCount)
+        assertEquals(a.currentNodes(), target().currentNodes())
+        assertEquals(a.currentGroups(), target().currentGroups())
+        assertEquals(a.currentSubscriptions(), target().currentSubscriptions())
+        assertEquals(src.currentSettings(), dst.currentSettings())
+        assertEquals(rule, dst.currentSettings().rules["example.app"])
+    }
+
+    @Test
+    fun staleRefreshAndReorderedAccounts() = runBlocking {
+        val a = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            onLogWarn = {}, onLogError = {})
+        val sub = sampleSub()
+        a.saveSubscription(sub)
+        val first = sampleNode().copy(username = "a")
+        val second = sampleNode("n2").copy(username = "b")
+        a.saveNode(first)
+        a.saveNode(second)
+        val past = a.beginRefresh(sub)
+        val ticket = a.beginRefresh(sub)
+        val incoming = listOf(second.copy(id = "x"), first.copy(id = "y"))
+        assertTrue(runCatching { a.replaceSubscriptionNodes(sub, incoming, past) }.isFailure)
+        a.replaceSubscriptionNodes(sub, incoming, ticket)
+        assertEquals(listOf(second, first), a.currentNodes())
+        val current = a.currentSubscriptions().single()
+        val stale = a.beginRefresh(current)
+        a.saveSubscription(current.copy(name = "edited"))
+        assertTrue(runCatching { a.replaceSubscriptionNodes(current, incoming, stale) }.isFailure)
+        a.deleteSubscription(sub.id)
+        assertTrue(runCatching { a.replaceSubscriptionNodes(current, incoming, stale) }.isFailure)
+        assertTrue(a.currentSubscriptions().isEmpty())
+    }
+
+    @Test
+    fun failedRefreshRestoresAllFilesAndInterruptedJournalReplays() = runBlocking {
+        val dir = tempDir.newFolder()
+        var fail = false
+        fun store() = ProxyNodeStore(dir, ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            atomicReplace = { from, to ->
+                if (fail && to.name == ProxyNodeStore.SUBS_FILE_NAME) throw IOException("fault")
+                defaultAtomicFileReplace(from, to)
+            }, onLogWarn = {}, onLogError = {})
+        val a = store()
+        a.saveSubscription(sampleSub())
+        a.saveGroup(sampleGroup())
+        a.saveNode(sampleNode())
+        fail = true
+        assertTrue(runCatching { a.replaceSubscriptionNodes(sampleSub(), listOf(sampleNode("new").copy(password="b"))) }.isFailure)
+        assertEquals(listOf(sampleNode()), store().currentNodes())
+        assertEquals(listOf(sampleGroup()), store().currentGroups())
+        assertEquals(listOf(sampleSub()), store().currentSubscriptions())
+        val file = File(dir, ProxyNodeStore.STORE_FILE_NAME)
+        val journal = CatalogJournal(dir, listOf(file))
+        journal.begin()
+        file.writeText("partial")
+        journal.recover(null)
+        assertEquals(listOf(sampleNode()), store().currentNodes())
+    }
+    @Test
+    fun invalidLegacyBackupNeverReplacesRulesOrCatalog() = runBlocking {
+        val p = prefs()
+        val a = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            policies = p, onLogWarn = {}, onLogError = {})
+        val rule = com.dualroute.app.model.AppRoutingRule(com.dualroute.app.model.AppNetworkPolicy.WIFI_FIRST,
+            OutboundRef(OutboundType.PROXY, listOf("n1")))
+        p.setRule("fixture.app", rule)
+        p.saveRoutingTemplate(null, "demo", rule)
+        a.saveNode(sampleNode())
+        val initial = p.currentSettings()
+        val json = p.exportBackupJson()
+        val bad = org.json.JSONObject(json)
+        bad.getJSONArray("routingTemplates").getJSONObject(0).getJSONObject("rule").getJSONObject("wifiOutbound").put("type","bad")
+        for (invalid in listOf(bad.toString(), """{"policies":{"fixture.app":99999}}""",
+            """{"rules":{"fixture.app":99}}""", """{"rules":{"fixture.app":{"policy":true}}}""",
+            """{"rules":{},"proxyGroups":[{"id":"a"},{"id":"a"}]}""",
+            """{"schemaVersion":7,"rules":{"fixture.app":{"policy":1}}}""")) {
+            assertTrue(runCatching { a.restoreLegacy(invalid) }.isFailure)
+            assertEquals(initial, p.currentSettings())
+            assertEquals(listOf(sampleNode()), a.currentNodes())
+        }
+        a.restoreLegacy(json)
+        assertEquals(initial, p.currentSettings())
+        a.restoreLegacy("""{"policies":{"fixture.app":${rule.policy.code}}}""")
+        assertEquals(rule.policy, p.currentSettings().rules.getValue("fixture.app").policy)
+    }
+
+    @Test
+    fun editingOrDeletingChildInvalidatesOnlyItsSubscription() = runBlocking {
+        val a = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            onLogWarn = {}, onLogError = {})
+        val sub = sampleSub()
+        val other = sampleSub("sub2")
+        a.saveNode(sampleNode())
+        a.saveSubscription(sub)
+        a.saveSubscription(other)
+        val first = a.beginRefresh(sub)
+        val unrelated = a.beginRefresh(other)
+        val edit = sampleNode().copy(name = "user edit")
+        a.saveNode(edit)
+        assertTrue(runCatching { a.replaceSubscriptionNodes(sub, listOf(sampleNode()), first) }.isFailure)
+        assertEquals(edit, a.currentNodes().single())
+        val next = a.beginRefresh(sub)
+        a.deleteNode(edit.id)
+        assertTrue(runCatching { a.replaceSubscriptionNodes(sub, listOf(sampleNode()), next) }.isFailure)
+        val second = sampleNode("n2").copy(subscriptionId = other.id)
+        a.replaceSubscriptionNodes(other, listOf(second), unrelated)
+        assertEquals(listOf(second), a.currentNodes())
+    }
+
+    @Test
+    fun manualDeletesClearTemplateAndRuleTogetherWithoutDowngrade() = runBlocking {
+        val p = prefs()
+        val folder = tempDir.newFolder()
+        var failWrite = false
+        fun store() = ProxyNodeStore(folder, ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            atomicReplace = { src, dst ->
+                if (failWrite && dst.name == ProxyNodeStore.GROUPS_FILE_NAME) throw IOException("test")
+                defaultAtomicFileReplace(src, dst)
+            }, policies = p, onLogWarn = {}, onLogError = {})
+        val a = store()
+        a.saveNode(sampleNode())
+        a.saveGroup(sampleGroup())
+        val rule = com.dualroute.app.model.AppRoutingRule(com.dualroute.app.model.AppNetworkPolicy.WIFI_FIRST,
+            OutboundRef(OutboundType.PROXY, listOf("n1")), OutboundRef(OutboundType.PROXY,listOf(sampleGroup().refId)))
+        p.setRule("fixture.app",rule)
+        p.saveRoutingTemplate(null,"fixture",rule)
+        failWrite = true
+        assertTrue(runCatching { a.deleteNode("n1") }.isFailure)
+        assertEquals(sampleNode(),store().currentNodes().single())
+        assertEquals(rule,p.currentSettings().routingTemplates.single().rule)
+        failWrite = false
+        a.deleteNode("n1")
+        assertTrue(store().currentGroups().single().nodeIds.isEmpty())
+        a.deleteGroup(sampleGroup().id)
+        val paused = OutboundRef(OutboundType.PROXY)
+        val expected = rule.copy(wifiOutbound = paused, cellularOutbound = paused)
+        assertEquals(expected,p.currentSettings().routingTemplates.single().rule)
+        assertEquals(expected,p.currentSettings().rules.getValue("fixture.app"))
+        assertTrue(store().currentGroups().isEmpty())
     }
 }

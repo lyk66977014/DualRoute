@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -12,20 +13,28 @@ import (
 )
 
 type HttpConnectOutbound struct {
-	id       string
-	host     string
-	port     uint16
-	username string
-	password string
+	id                   string
+	host                 string
+	port                 uint16
+	username             string
+	password             string
+	security, serverName string
 }
 
 func NewHttpConnectOutbound(cfg ProxyNodeConfig) *HttpConnectOutbound {
+	if !validProxySecurity(cfg) {
+		return nil
+	}
+	if strings.EqualFold(cfg.Protocol, "https") {
+		cfg.Security = "tls"
+	}
 	return &HttpConnectOutbound{
 		id:       "node:" + cfg.ID,
 		host:     strings.TrimSpace(cfg.Host),
 		port:     uint16(cfg.Port),
 		username: cfg.Username,
 		password: cfg.Password,
+		security: strings.ToLower(strings.TrimSpace(cfg.Security)), serverName: strings.TrimSpace(cfg.SNI),
 	}
 }
 
@@ -57,12 +66,36 @@ func (h *HttpConnectOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, 
 	if err != nil {
 		return nil, wrapProxyTransportError(fmt.Errorf("dial http proxy %s: %w", proxyAddr, err))
 	}
+	raw := conn
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stop()
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	}
 
+	switch h.security {
+	case "", "none":
+	case "tls":
+		name := h.serverName
+		if name == "" {
+			name = strings.Trim(h.host, "[]")
+		}
+		tc := tls.Client(raw, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, wrapProxyTransportError(fmt.Errorf("proxy TLS: %w", err))
+		}
+		conn = tc
+	default:
+		_ = raw.Close()
+		return nil, fmt.Errorf("unsupported HTTP proxy security")
+	}
 	dest := target.AddrString()
 	var sb strings.Builder
 	sb.WriteString("CONNECT ")
@@ -78,6 +111,10 @@ func (h *HttpConnectOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, 
 	}
 	sb.WriteString("\r\n")
 
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	if _, err := conn.Write([]byte(sb.String())); err != nil {
 		_ = conn.Close()
 		return nil, wrapProxyTransportError(fmt.Errorf("http connect write: %w", err))
@@ -115,6 +152,10 @@ func (h *HttpConnectOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, 
 		return nil, fmt.Errorf("http connect failed with status %d", code)
 	}
 
+	if !stop() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	_ = conn.SetDeadline(time.Time{})
 	return &bufferedConn{Conn: conn, r: br}, nil
 }

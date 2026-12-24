@@ -138,7 +138,7 @@ func TestV3EnvelopeLanBypassAndFallbackReset(t *testing.T) {
 	wifiFallbackCell := &mockCloser{}
 	cellOnlyConn := &mockCloser{}
 	r.TrackConn(10003, RouteDecision{Kind: KindWifi, Handle: 101, OutboundID: OutboundIDDirect, PathKey: "WIFI:direct"}, PolicyWifiFirst, wifiPrimary)
-	r.TrackConn(10003, RouteDecision{Kind: KindCellular, Handle: 202, OutboundID: OutboundIDDirect, PathKey: "CELLULAR:direct"}, PolicyWifiFirst, wifiFallbackCell)
+	r.TrackConn(10003, RouteDecision{Kind: KindCellular, Handle: 202, OutboundID: OutboundIDDirect, PathKey: "CELLULAR:direct", RuleGen: r.uidRuleGens[10003]}, PolicyWifiFirst, wifiFallbackCell)
 	r.TrackConn(10002, RouteDecision{Kind: KindCellular, Handle: 202, OutboundID: OutboundIDDirect, PathKey: "CELLULAR:direct"}, PolicyCellularOnly, cellOnlyConn)
 
 	closed := r.ResetFallbackForRecoveredKind(KindWifi)

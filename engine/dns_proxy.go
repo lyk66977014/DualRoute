@@ -59,6 +59,14 @@ func exchangeDnsOverProxyTCPTracked(
 		return nil, err
 	}
 	defer conn.Close()
+	if err := dctx.Err(); err != nil {
+		if r != nil && !r.decisionCurrent(uid, dec) {
+			return nil, ErrDnsFlowStale
+		}
+		return nil, err
+	}
+	stop := context.AfterFunc(dctx, func() { _ = conn.Close() })
+	defer stop()
 
 	// Synchronously register conn under r.connMu against (uid, dec.RuleGen) BEFORE writing the
 	// first DNS frame. If DialTCP raced and returned late after a rule switch, TrackConnIfCurrent
@@ -78,7 +86,7 @@ func exchangeDnsOverProxyTCPTracked(
 		beforeFirstWrite()
 	}
 
-	if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+	if r != nil && !r.decisionCurrent(uid, dec) {
 		r.blockedFlows.Add(1)
 		r.recordUidBlocked(uid)
 		r.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_pre_write")
@@ -93,7 +101,7 @@ func exchangeDnsOverProxyTCPTracked(
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))
 	copy(frame[2:], query)
 	if _, err := conn.Write(frame); err != nil {
-		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+		if r != nil && !r.decisionCurrent(uid, dec) {
 			return nil, ErrDnsFlowStale
 		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy write: %w", err))
@@ -101,7 +109,7 @@ func exchangeDnsOverProxyTCPTracked(
 
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+		if r != nil && !r.decisionCurrent(uid, dec) {
 			return nil, ErrDnsFlowStale
 		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy length read: %w", err))
@@ -112,12 +120,12 @@ func exchangeDnsOverProxyTCPTracked(
 	}
 	resp := make([]byte, respLen)
 	if _, err := io.ReadFull(conn, resp); err != nil {
-		if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+		if r != nil && !r.decisionCurrent(uid, dec) {
 			return nil, ErrDnsFlowStale
 		}
 		return nil, wrapProxyTransportError(fmt.Errorf("dns-over-proxy body read: %w", err))
 	}
-	if r != nil && !r.IsFlowCurrent(uid, dec.RuleGen) {
+	if r != nil && !r.decisionCurrent(uid, dec) {
 		return nil, ErrDnsFlowStale
 	}
 

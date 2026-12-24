@@ -1,5 +1,6 @@
 package com.dualroute.app.data
 
+import com.dualroute.app.model.acceptsSecurity
 import android.util.Base64
 import com.dualroute.app.model.ProxyNodeConfig
 import com.dualroute.app.model.ProxyProtocol
@@ -119,6 +120,7 @@ object ProxyUriParser {
                 skipped++
             }
         }
+        if (skipped > ssrSkipped) warnings.add("已跳过 " + (skipped - ssrSkipped) + " 个格式或安全设置不受支持的节点")
         if (ssrSkipped > 0) {
             warnings.add("已跳过 $ssrSkipped 条暂不支持的 SSR 链接")
         }
@@ -139,9 +141,9 @@ object ProxyUriParser {
             lower.startsWith("trojan://") -> parseTrojan(line, subscriptionId, subscriptionName)
             lower.startsWith("vmess://") -> parseVmess(line, subscriptionId, subscriptionName)
             lower.startsWith("socks5://") || lower.startsWith("socks://") -> parseSocks5(line, subscriptionId, subscriptionName)
-            lower.startsWith("http://") -> parseHttp(line, subscriptionId, subscriptionName)
+            lower.startsWith("http://") || lower.startsWith("https://") -> parseHttp(line, subscriptionId, subscriptionName)
             else -> null
-        }
+        }?.takeIf { it.protocol.acceptsSecurity(it.security) }
     }
 
     suspend fun fetchSubscription(
@@ -519,6 +521,8 @@ object ProxyUriParser {
 
     private fun parseSocks5(raw: String, subId: String, subName: String): ProxyNodeConfig? {
         val p = parseTolerantUri(raw, 1080) ?: return null
+        if (p.query["tls"]?.lowercase() !in listOf(null, "false", "0") ||
+            p.query["security"]?.lowercase() !in listOf(null, "none")) return null
         var user = ""
         var pass = ""
         val rawInfo = p.userInfo
@@ -548,7 +552,13 @@ object ProxyUriParser {
     }
 
     private fun parseHttp(raw: String, subId: String, subName: String): ProxyNodeConfig? {
-        val p = parseTolerantUri(raw, 8080) ?: return null
+        val https = raw.startsWith("https://", ignoreCase = true)
+        val p = parseTolerantUri(raw, if (https) 443 else 8080) ?: return null
+        val flag = p.query["tls"]?.lowercase()
+        val mode = p.query["security"]?.lowercase()
+        if (flag !in listOf(null,"1","0","true","false") || mode !in listOf(null,"tls","none")) return null
+        val secure = https || mode == "tls" || flag == "1" || flag == "true"
+        if (secure && (mode == "none" || flag == "0" || flag == "false")) return null
         var user = ""
         var pass = ""
         val rawInfo = p.userInfo
@@ -567,6 +577,7 @@ object ProxyUriParser {
             id = newNodeId(),
             name = name,
             protocol = ProxyProtocol.HTTP,
+            security = if (secure) "tls" else "none", sni = p.query["sni"].orEmpty(),
             host = p.host,
             port = p.port,
             username = user,
@@ -654,6 +665,7 @@ object ProxyUriParser {
                 skipped++
             }
         }
+        if (skipped > ssrSkipped) warnings.add("已跳过 " + (skipped - ssrSkipped) + " 个格式或安全设置不受支持的节点")
         if (ssrSkipped > 0) {
             warnings.add("已跳过 $ssrSkipped 条暂不支持的 SSR 节点")
         }
@@ -670,6 +682,7 @@ object ProxyUriParser {
         val port = yamlInt(m, "port") ?: return null
         if (host.isBlank() || port !in 1..65535) return null
         val name = yamlStr(m, "name").ifBlank { "$type $host:$port" }
+        if (m.containsKey("tls") && yamlStr(m, "tls").lowercase() !in setOf("true", "false", "0", "1")) return null
         val udp = yamlBool(m, "udp", default = true)
         val skipCert = yamlBool(m, "skip-cert-verify", default = false)
         val alpn = yamlAlpn(m["alpn"])
@@ -725,6 +738,7 @@ object ProxyUriParser {
                 val reality = m["reality-opts"] as? Map<*, *>
                 val pubKey = yamlStr(reality, "public-key")
                 val shortId = yamlStr(reality, "short-id")
+                if (m.containsKey("reality-opts") && pubKey.isBlank()) return null
                 val tlsOn = yamlBool(m, "tls", default = pubKey.isNotBlank())
                 val security = when {
                     pubKey.isNotBlank() -> "reality"
@@ -859,7 +873,7 @@ object ProxyUriParser {
                     subscriptionName = subscriptionName,
                 )
             }
-            "socks5" -> ProxyNodeConfig(
+            "socks5" -> if (m.containsKey("tls") && yamlStr(m,"tls").lowercase() !in listOf("false","0")) null else ProxyNodeConfig(
                 id = newNodeId(),
                 name = name,
                 protocol = ProxyProtocol.SOCKS5,
@@ -871,9 +885,11 @@ object ProxyUriParser {
                 subscriptionId = subscriptionId,
                 subscriptionName = subscriptionName,
             )
-            "http" -> ProxyNodeConfig(
+            "http" -> if (m.containsKey("tls") && yamlStr(m,"tls").lowercase() !in listOf("true","false","1","0")) null else ProxyNodeConfig(
                 id = newNodeId(),
                 name = name,
+                security = if (yamlStr(m,"tls").lowercase() in listOf("true","1")) "tls" else "none",
+                sni = yamlStr(m, "servername").ifBlank { yamlStr(m, "sni") },
                 protocol = ProxyProtocol.HTTP,
                 host = host,
                 port = port,
@@ -903,7 +919,7 @@ object ProxyUriParser {
             val parsed = runCatching { parseSingBoxOutbound(o, type, subscriptionId, subscriptionName) }.getOrNull()
             if (parsed != null) nodes.add(parsed) else skipped++
         }
-        return BatchImportResult(nodes, skipped, emptyList())
+        return BatchImportResult(nodes, skipped, if (skipped > 0) listOf("已跳过 $skipped 个格式或安全设置不受支持的节点") else emptyList())
     }
 
     private fun parseSingBoxOutbound(
@@ -922,10 +938,13 @@ object ProxyUriParser {
         if (host.isBlank() || port !in 1..65535) return null
         val name = o.optString("tag").trim().ifBlank { "$type $host:$port" }
         val tls = o.optJSONObject("tls")
+        if (o.has("tls") && (tls == null || tls.opt("enabled") !is Boolean)) return null
         val tlsEnabled = tls?.optBoolean("enabled", false) == true
         val reality = tls?.optJSONObject("reality")
         val realityEnabled = reality?.optBoolean("enabled", false) == true
         val pubKey = reality?.optString("public_key").orEmpty().trim()
+        if (tls?.has("reality") == true && (reality == null || reality.opt("enabled") !is Boolean)) return null
+        if (realityEnabled && (!tlsEnabled || pubKey.isBlank())) return null
         val shortId = reality?.optString("short_id").orEmpty().trim()
         val sni = tls?.optString("server_name").orEmpty().trim()
         val insecure = tls?.optBoolean("insecure", false) == true
@@ -1090,7 +1109,7 @@ object ProxyUriParser {
                     subscriptionName = subscriptionName,
                 )
             }
-            "socks" -> ProxyNodeConfig(
+            "socks" -> if (o.has("tls") && (tls == null || tls.opt("enabled") != false)) null else ProxyNodeConfig(
                 id = newNodeId(),
                 name = name,
                 protocol = ProxyProtocol.SOCKS5,
@@ -1102,9 +1121,11 @@ object ProxyUriParser {
                 subscriptionId = subscriptionId,
                 subscriptionName = subscriptionName,
             )
-            "http" -> ProxyNodeConfig(
+            "http" -> if (o.has("tls") && (tls == null || tls.opt("enabled") !is Boolean || tls.has("certificate_public_key_sha256"))) null else ProxyNodeConfig(
                 id = newNodeId(),
                 name = name,
+                security = if (tlsEnabled) "tls" else "none",
+                sni = sni,
                 protocol = ProxyProtocol.HTTP,
                 host = host,
                 port = port,
@@ -1135,7 +1156,7 @@ object ProxyUriParser {
         val v = m?.get(key) ?: return default
         return when (v) {
             is Boolean -> v
-            else -> v.toString().trim().equals("true", ignoreCase = true)
+            else -> v.toString().trim().lowercase() in setOf("true", "1")
         }
     }
 
@@ -1237,5 +1258,5 @@ object ProxyUriParser {
         }.getOrNull()
     }
 
-    private fun newNodeId(): String = UUID.randomUUID().toString().take(8)
+    private fun newNodeId(): String = UUID.randomUUID().toString()
 }
