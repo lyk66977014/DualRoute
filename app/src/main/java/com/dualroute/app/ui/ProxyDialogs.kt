@@ -86,6 +86,8 @@ import androidx.compose.ui.unit.dp
 import com.dualroute.app.model.DEFAULT_URL_TEST_INTERVAL_SEC
 import com.dualroute.app.model.DEFAULT_URL_TEST_TOLERANCE_MS
 import com.dualroute.app.model.DEFAULT_URL_TEST_URL
+import com.dualroute.app.model.OutboundRef
+import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyGroupMode
 import com.dualroute.app.model.ProxyHealthUi
@@ -2288,15 +2290,16 @@ fun NodePickerInline(
     label: String,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig> = emptyList(),
-    selectedNodeIds: List<String>,
-    onChange: (List<String>) -> Unit,
+    outbound: OutboundRef,
+    onChange: (OutboundRef) -> Unit,
 ) {
     var showSelector by remember { mutableStateOf(false) }
     val nodeById = remember(nodes) { nodes.associateBy { it.id } }
     val groupByRef = remember(groups) { groups.associateBy { it.refId } }
-    val validSelected = remember(selectedNodeIds, nodeById, groupByRef) {
-        selectedNodeIds.filter { it in nodeById || it in groupByRef }
-    }
+    val usingProxy = outbound.type == OutboundType.PROXY
+    val selectedIds = if (usingProxy) outbound.nodeIds else emptyList()
+    val availableCount = selectedIds.count { it in nodeById || it in groupByRef }
+    val missingCount = selectedIds.size - availableCount
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -2307,35 +2310,39 @@ fun NodePickerInline(
             Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = if (validSelected.isEmpty()) MaterialTheme.colorScheme.surfaceContainerHighest
+                color = if (!usingProxy) MaterialTheme.colorScheme.surfaceContainerHighest
                 else MaterialTheme.colorScheme.primaryContainer,
             ) {
                 Text(
-                    text = if (validSelected.isEmpty()) "直连" else "代理 · ${validSelected.size} 项",
+                    text = when {
+                        !usingProxy -> "直连"
+                        availableCount == 0 -> "代理不可用"
+                        else -> "代理 · $availableCount 项"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Medium,
-                    color = if (validSelected.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (!usingProxy) MaterialTheme.colorScheme.onSurfaceVariant
                     else MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                 )
             }
         }
 
-        if (validSelected.isEmpty()) {
+        if (!usingProxy) {
             Text(
                 "当前：直接连接（直出物理网卡）",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        } else {
+        } else if (selectedIds.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                validSelected.forEachIndexed { idx, refId ->
+                selectedIds.forEachIndexed { idx, refId ->
                     val grp = groupByRef[refId]
                     val n = nodeById[refId]
                     val displayLabel = when {
                         grp != null -> "[策略组] ${grp.name} (${grp.mode.labelZh})"
                         n != null -> "${n.name} (${n.protocolBadgeZh})"
-                        else -> return@forEachIndexed
+                        else -> "节点或策略组已缺失"
                     }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -2352,7 +2359,7 @@ fun NodePickerInline(
                                 else MaterialTheme.colorScheme.secondaryContainer,
                             ) {
                                 Text(
-                                    text = if (idx == 0) "主" else "备$idx",
+                                    text = "候选 ${idx + 1}",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = if (idx == 0) MaterialTheme.colorScheme.onPrimaryContainer
@@ -2364,17 +2371,15 @@ fun NodePickerInline(
                             Text(
                                 displayLabel,
                                 style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             if (idx > 0) {
                                 IconButton(
                                     onClick = {
-                                        val next = validSelected.toMutableList()
+                                        val next = selectedIds.toMutableList()
                                         val moved = next.removeAt(idx)
                                         next.add(idx - 1, moved)
-                                        onChange(next)
+                                        onChange(outbound.copy(nodeIds = next))
                                     },
                                     modifier = Modifier.size(28.dp),
                                 ) {
@@ -2382,7 +2387,7 @@ fun NodePickerInline(
                                 }
                             }
                             IconButton(
-                                onClick = { onChange(validSelected.filterNot { it == refId }) },
+                                onClick = { onChange(outbound.copy(nodeIds = selectedIds.filterIndexed { index, _ -> index != idx })) },
                                 modifier = Modifier.size(28.dp),
                             ) {
                                 Icon(Icons.Rounded.Close, contentDescription = "移除", modifier = Modifier.size(16.dp))
@@ -2393,7 +2398,15 @@ fun NodePickerInline(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        if (usingProxy && (availableCount == 0 || missingCount > 0)) {
+            Text(
+                text = if (availableCount == 0) "代理绑定已保留，请选择可用候选或手动切回直连。" else
+                    "有 $missingCount 项引用已缺失。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
             if (nodes.isEmpty() && groups.isEmpty()) {
                 Text(
                     "尚未添加代理节点，请先在「节点」页中添加或导入。",
@@ -2405,19 +2418,18 @@ fun NodePickerInline(
                 FilledTonalButton(
                     onClick = { showSelector = true },
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (validSelected.isEmpty()) "选择策略组 / 节点 ($totalCount)" else "调整节点 / 顺序 ($totalCount)")
+                    Text(if (selectedIds.isEmpty()) "选择策略组 / 节点 ($totalCount)" else "调整节点 / 顺序 ($totalCount)")
                 }
-                if (validSelected.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = { onChange(emptyList()) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("切回直连")
-                    }
+            }
+            if (usingProxy) {
+                OutlinedButton(
+                    onClick = { onChange(OutboundRef()) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("切回直连")
                 }
             }
         }
@@ -2429,10 +2441,10 @@ fun NodePickerInline(
             title = label,
             nodes = nodes,
             groups = groups,
-            initialSelectedIds = validSelected,
+            initialSelectedIds = selectedIds,
             onDismiss = { showSelector = false },
             onConfirm = { picked ->
-                onChange(picked)
+                if (picked.isNotEmpty() || usingProxy) onChange(OutboundRef(OutboundType.PROXY, picked))
                 showSelector = false
             },
         )

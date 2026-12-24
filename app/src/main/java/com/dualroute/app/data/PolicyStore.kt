@@ -17,6 +17,8 @@ import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.ProxyDnsMode
 import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyGroupMode
+import com.dualroute.app.model.RoutingPolicyPatch
+import com.dualroute.app.model.RoutingPolicyTemplate
 import com.dualroute.app.model.SubscriptionConfig
 import com.dualroute.app.model.WifiDnsMode
 import kotlinx.coroutines.flow.Flow
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 private val Context.policyDataStore by preferencesDataStore(name = "dualroute_prefs")
 
@@ -41,8 +44,10 @@ data class AppSettings(
     val cellularCustomDns: String = "",
     val proxyDnsMode: ProxyDnsMode = ProxyDnsMode.CLOUDFLARE,
     val proxyCustomDns: String = "",
+    val routingTemplates: List<RoutingPolicyTemplate> = emptyList(),
 ) {
-    val policies: Map<String, AppNetworkPolicy> get() = rules.mapValues { it.value.policy }
+    val policies: Map<String, AppNetworkPolicy>
+        get() = rules.filterValues { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }.mapValues { it.value.policy }
 }
 
 data class BackupRestoreSummary(
@@ -51,12 +56,14 @@ data class BackupRestoreSummary(
     val subscriptionCount: Int,
     val groups: List<ProxyGroupConfig>,
     val subscriptions: List<SubscriptionConfig>,
+    val templateCount: Int = 0,
 )
 
 class PolicyStore(private val context: Context) {
 
     private object Keys {
         val POLICIES_JSON = stringPreferencesKey("policies_json")
+        val ROUTING_TEMPLATES_JSON = stringPreferencesKey("routing_templates_json")
         val RESET_FALLBACK_ON_RECOVERY = booleanPreferencesKey("reset_fallback_on_recovery")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val AUTO_START_DELAY_SEC = intPreferencesKey("auto_start_delay_sec")
@@ -87,49 +94,52 @@ class PolicyStore(private val context: Context) {
             cellularCustomDns = prefs[Keys.CELLULAR_CUSTOM_DNS].orEmpty(),
             proxyDnsMode = ProxyDnsMode.fromKey(prefs[Keys.PROXY_DNS_MODE]),
             proxyCustomDns = prefs[Keys.PROXY_CUSTOM_DNS].orEmpty(),
+            routingTemplates = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON]),
         )
     }
 
     suspend fun currentSettings(): AppSettings = settingsFlow.first()
 
-    suspend fun setPolicy(packageName: String, policy: AppNetworkPolicy) {
-        context.policyDataStore.edit { prefs ->
-            val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty()).toMutableMap()
-            if (policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
-                map.remove(packageName)
-            } else {
-                val existing = map[packageName] ?: AppRoutingRule()
-                map[packageName] = existing.copy(policy = policy)
-            }
-            prefs[Keys.POLICIES_JSON] = encodeRules(map)
-        }
-    }
+    suspend fun setPolicy(packageName: String, policy: AppNetworkPolicy) =
+        setPoliciesBatch(listOf(packageName), policy)
 
-    suspend fun setPoliciesBatch(packageNames: Collection<String>, policy: AppNetworkPolicy) {
-        if (packageNames.isEmpty()) return
+    suspend fun setPoliciesBatch(packageNames: Collection<String>, policy: AppNetworkPolicy) =
+        applyRoutingPatch(packageNames, RoutingPolicyPatch(policy = policy))
+
+    suspend fun applyRoutingPatch(packageNames: Collection<String>, patch: RoutingPolicyPatch) {
+        if (packageNames.isEmpty() || patch.isEmpty) return
         context.policyDataStore.edit { prefs ->
             val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty()).toMutableMap()
             for (pkg in packageNames) {
-                if (policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
-                    map.remove(pkg)
-                } else {
-                    val existing = map[pkg] ?: AppRoutingRule()
-                    map[pkg] = existing.copy(policy = policy)
-                }
+                map[pkg] = patch.applyTo(map[pkg] ?: AppRoutingRule())
             }
             prefs[Keys.POLICIES_JSON] = encodeRules(map)
         }
     }
 
-    suspend fun setRule(packageName: String, rule: AppRoutingRule) {
+    suspend fun setRule(packageName: String, rule: AppRoutingRule) =
+        applyRoutingPatch(listOf(packageName), RoutingPolicyPatch.fromRule(rule))
+
+    suspend fun saveRoutingTemplate(id: String?, name: String, rule: AppRoutingRule) {
+        val label = name.trim()
+        require(label.length in 1..60) { "模板名称需为 1–60 个字符" }
         context.policyDataStore.edit { prefs ->
-            val map = decodeRules(prefs[Keys.POLICIES_JSON].orEmpty()).toMutableMap()
-            if (rule.policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
-                map.remove(packageName)
+            val existing = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
+            require(existing.none { it.id != id && it.name.equals(label, ignoreCase = true) }) { "已有同名模板" }
+            val updated = if (id == null) {
+                existing + RoutingPolicyTemplate(UUID.randomUUID().toString(), label, rule)
             } else {
-                map[packageName] = rule
+                require(existing.any { it.id == id }) { "模板已删除" }
+                existing.map { if (it.id == id) it.copy(name = label, rule = rule) else it }
             }
-            prefs[Keys.POLICIES_JSON] = encodeRules(map)
+            prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(updated).toString()
+        }
+    }
+
+    suspend fun deleteRoutingTemplate(id: String) {
+        context.policyDataStore.edit { prefs ->
+            val existing = decodeStoredTemplates(prefs[Keys.ROUTING_TEMPLATES_JSON])
+            prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(existing.filterNot { it.id == id }).toString()
         }
     }
 
@@ -185,6 +195,74 @@ class PolicyStore(private val context: Context) {
                 if (id.isNotBlank()) ids.add(id)
             }
             return OutboundRef(type = OutboundType.PROXY, nodeIds = ids)
+        }
+
+        internal fun decodeRules(raw: String): Map<String, AppRoutingRule> {
+            if (raw.isBlank()) return emptyMap()
+            return runCatching {
+                val obj = JSONObject(raw)
+                val result = LinkedHashMap<String, AppRoutingRule>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val pkg = keys.next()
+                    val v = obj.opt(pkg)
+                    when (v) {
+                        is Int -> {
+                            val p = AppNetworkPolicy.fromCode(v)
+                            if (p != AppNetworkPolicy.SYSTEM_DEFAULT) {
+                                result[pkg] = AppRoutingRule(policy = p)
+                            }
+                        }
+                        is JSONObject -> decodeRule(v).takeIf { it != AppRoutingRule() }?.let { result[pkg] = it }
+                    }
+                }
+                result
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun encodeRules(map: Map<String, AppRoutingRule>): String {
+            val obj = JSONObject()
+            for ((pkg, r) in map) {
+                if (r != AppRoutingRule()) obj.put(pkg, encodeRule(r))
+            }
+            return obj.toString()
+        }
+
+        private fun decodeRule(obj: JSONObject) = AppRoutingRule(
+            policy = AppNetworkPolicy.fromCode(obj.optInt("policy", 0)),
+            wifiOutbound = decodeOutbound(obj.optJSONObject("wifiOutbound")),
+            cellularOutbound = decodeOutbound(obj.optJSONObject("cellularOutbound")),
+            fallbackOnProxyFailure = obj.optBoolean("fallbackOnProxyFailure", true),
+        )
+
+        private fun encodeOutbound(ref: OutboundRef) = JSONObject()
+            .put("type", ref.type.name)
+            .put("nodeIds", JSONArray(ref.nodeIds))
+
+        private fun encodeRule(rule: AppRoutingRule) = JSONObject()
+            .put("policy", rule.policy.code)
+            .put("wifiOutbound", encodeOutbound(rule.wifiOutbound))
+            .put("cellularOutbound", encodeOutbound(rule.cellularOutbound))
+            .put("fallbackOnProxyFailure", rule.fallbackOnProxyFailure)
+
+        internal fun encodeTemplates(templates: List<RoutingPolicyTemplate>) = JSONArray().apply {
+            for (template in templates) {
+                put(JSONObject().put("id", template.id).put("name", template.name).put("rule", encodeRule(template.rule)))
+            }
+        }
+
+        private fun decodeStoredTemplates(raw: String?): List<RoutingPolicyTemplate> =
+            if (raw == null) emptyList() else decodeTemplates(JSONArray(raw))
+
+        internal fun decodeTemplates(array: JSONArray): List<RoutingPolicyTemplate> = buildList {
+            val ids = HashSet<String>()
+            for (index in 0 until array.length()) {
+                val entry = array.getJSONObject(index)
+                val id = entry.getString("id")
+                val name = entry.getString("name").trim()
+                require(id.isNotBlank() && ids.add(id) && name.length in 1..60) { "无效的策略模板" }
+                add(RoutingPolicyTemplate(id, name, decodeRule(entry.getJSONObject("rule"))))
+            }
         }
     }
 
@@ -248,7 +326,7 @@ class PolicyStore(private val context: Context) {
     ): String {
         val s = currentSettings()
         val root = JSONObject()
-        root.put("schemaVersion", 6)
+        root.put("schemaVersion", 7)
         root.put("resetFallbackOnRecovery", s.resetFallbackOnRecovery)
         root.put("autoStartOnBoot", s.autoStartOnBoot)
         root.put("autoStartDelaySec", s.autoStartDelaySec)
@@ -261,10 +339,9 @@ class PolicyStore(private val context: Context) {
         root.put("proxyDnsMode", s.proxyDnsMode.key)
         root.put("proxyCustomDns", s.proxyCustomDns)
         root.put("rules", JSONObject(encodeRules(s.rules)))
+        root.put("routingTemplates", encodeTemplates(s.routingTemplates))
         val polObj = JSONObject()
-        for ((pkg, r) in s.rules) {
-            polObj.put(pkg, r.policy.code)
-        }
+        for ((pkg, policy) in s.policies) polObj.put(pkg, policy.code)
         root.put("policies", polObj)
         val grpArr = JSONArray()
         for (g in groups) {
@@ -305,6 +382,11 @@ class PolicyStore(private val context: Context) {
             root.has("rules") -> decodeRules(root.getJSONObject("rules").toString())
             root.has("policies") -> decodeRules(root.getJSONObject("policies").toString())
             else -> throw IllegalArgumentException("备份 JSON 缺少 rules/policies 字段")
+        }
+        val importedTemplates = if (root.has("routingTemplates")) {
+            decodeTemplates(root.getJSONArray("routingTemplates"))
+        } else {
+            null
         }
         val parsedGroups = ArrayList<ProxyGroupConfig>()
         root.optJSONArray("proxyGroups")?.let { arr ->
@@ -356,6 +438,9 @@ class PolicyStore(private val context: Context) {
         }
         context.policyDataStore.edit { prefs ->
             prefs[Keys.POLICIES_JSON] = encodeRules(imported)
+            if (importedTemplates != null) {
+                prefs[Keys.ROUTING_TEMPLATES_JSON] = encodeTemplates(importedTemplates).toString()
+            }
             if (root.has("resetFallbackOnRecovery")) {
                 prefs[Keys.RESET_FALLBACK_ON_RECOVERY] = root.optBoolean("resetFallbackOnRecovery", true)
             }
@@ -398,66 +483,7 @@ class PolicyStore(private val context: Context) {
             subscriptionCount = parsedSubs.size,
             groups = parsedGroups,
             subscriptions = parsedSubs,
+            templateCount = importedTemplates?.size ?: 0,
         )
-    }
-
-    private fun decodeOutbound(obj: JSONObject?): OutboundRef =
-        Companion.decodeOutbound(obj)
-
-    private fun decodeRules(raw: String): Map<String, AppRoutingRule> {
-        if (raw.isBlank()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(raw)
-            val result = LinkedHashMap<String, AppRoutingRule>()
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val pkg = keys.next()
-                val v = obj.opt(pkg)
-                when (v) {
-                    is Int -> {
-                        val p = AppNetworkPolicy.fromCode(v)
-                        if (p != AppNetworkPolicy.SYSTEM_DEFAULT) {
-                            result[pkg] = AppRoutingRule(policy = p)
-                        }
-                    }
-                    is JSONObject -> {
-                        val p = AppNetworkPolicy.fromCode(v.optInt("policy", 0))
-                        if (p != AppNetworkPolicy.SYSTEM_DEFAULT) {
-                            result[pkg] = AppRoutingRule(
-                                policy = p,
-                                wifiOutbound = decodeOutbound(v.optJSONObject("wifiOutbound")),
-                                cellularOutbound = decodeOutbound(v.optJSONObject("cellularOutbound")),
-                                fallbackOnProxyFailure = v.optBoolean("fallbackOnProxyFailure", true),
-                            )
-                        }
-                    }
-                }
-            }
-            result
-        }.getOrDefault(emptyMap())
-    }
-
-    private fun encodeRules(map: Map<String, AppRoutingRule>): String {
-        val obj = JSONObject()
-        for ((pkg, r) in map) {
-            if (r.policy == AppNetworkPolicy.SYSTEM_DEFAULT) continue
-            val rObj = JSONObject()
-                .put("policy", r.policy.code)
-                .put(
-                    "wifiOutbound",
-                    JSONObject()
-                        .put("type", r.wifiOutbound.type.name)
-                        .put("nodeIds", JSONArray(r.wifiOutbound.nodeIds))
-                )
-                .put(
-                    "cellularOutbound",
-                    JSONObject()
-                        .put("type", r.cellularOutbound.type.name)
-                        .put("nodeIds", JSONArray(r.cellularOutbound.nodeIds))
-                )
-                .put("fallbackOnProxyFailure", r.fallbackOnProxyFailure)
-            obj.put(pkg, rObj)
-        }
-        return obj.toString()
     }
 }

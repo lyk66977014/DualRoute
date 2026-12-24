@@ -6,9 +6,9 @@
 
 适合愿意反馈问题的 Beta 测试者。Android 10（API 29）及以上可安装。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
 
-[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.3-beta/DualRoute-v0.8.3-arm64-release.apk)
+[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.4-beta/DualRoute-v0.8.4-arm64-release.apk)
 
-[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.3-beta/DualRoute-v0.8.3-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.3-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.4-beta/DualRoute-v0.8.4-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
 
 ## 核心特性
 - **四类六种分应用物理网络策略**：

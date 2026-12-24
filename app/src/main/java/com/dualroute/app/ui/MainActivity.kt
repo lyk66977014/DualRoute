@@ -96,8 +96,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.MenuAnchorType
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
@@ -111,7 +114,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -143,13 +145,14 @@ import com.dualroute.app.model.AppRoutingRule
 import com.dualroute.app.model.CellularDnsMode
 import com.dualroute.app.model.DualNetworkSnapshot
 import com.dualroute.app.model.InstalledAppItem
-import com.dualroute.app.model.OutboundRef
 import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.PhysicalNetworkInfo
 import com.dualroute.app.model.ProxyDnsMode
 import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyHealthUi
 import com.dualroute.app.model.ProxyNodeConfig
+import com.dualroute.app.model.RoutingPolicyPatch
+import com.dualroute.app.model.RoutingPolicyTemplate
 import com.dualroute.app.model.UidTrafficStatsUi
 import com.dualroute.app.model.WifiDnsMode
 import com.dualroute.app.model.expandOutboundNodeIds
@@ -157,7 +160,6 @@ import com.dualroute.app.model.parseCustomDnsServers
 import com.dualroute.app.ui.components.AppIconMemoryCache
 import com.dualroute.app.ui.components.InstalledAppIcon
 import com.dualroute.app.ui.theme.DualRouteTheme
-import com.dualroute.app.ui.theme.policyVisualFor
 import com.dualroute.app.vpn.DualRouteVpnService
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -328,15 +330,6 @@ private data class RawInstalledApp(
     val isSystem: Boolean,
     val isLaunchable: Boolean,
 )
-
-private enum class AppFilterMode(val labelZh: String) {
-    ALL("全部"),
-    MANAGED("已配置"),
-    CELLULAR_ONLY("仅数据"),
-    WIFI_ONLY("仅 Wi-Fi"),
-    PRIORITY("优先切换"),
-    BLOCK("禁止"),
-}
 
 private data class RestartBannerState(
     val running: Boolean = false,
@@ -727,7 +720,7 @@ private fun DualRouteApp(
                     proxyFeatureEnabled = settings.proxyFeatureEnabled,
                     proxyNodes = proxyNodes,
                     proxyGroups = proxyGroups,
-                    showSystemApps = settings.showSystemApps,
+                    routingTemplates = settings.routingTemplates,
                     onRefreshApps = {
                         scope.launch {
                             rawApps = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
@@ -735,18 +728,16 @@ private fun DualRouteApp(
                         }
                     },
                     onSaveRule = { pkg, rule ->
-                        scope.launch {
-                            policyStore.setRule(pkg, rule)
-                            onConfigChanged("应用分流策略已更新")
-                        }
+                        policyStore.setRule(pkg, rule)
+                        onConfigChanged("应用分流策略已更新")
                     },
-                    onBatchUpdatePolicy = { pkgs, policy ->
-                        scope.launch {
-                            policyStore.setPoliciesBatch(pkgs, policy)
-                            onConfigChanged("已批量更新 ${pkgs.size} 个应用策略")
-                            snackbarHostState.showSnackbar("已批量将 ${pkgs.size} 个应用设为「${policy.labelZh}」")
-                        }
+                    onApplyBatchPatch = { pkgs, patch ->
+                        policyStore.applyRoutingPatch(pkgs, patch)
+                        onConfigChanged("已批量更新 ${pkgs.size} 个应用策略")
+                        scope.launch { snackbarHostState.showSnackbar("已保存 ${pkgs.size} 个应用的批量配置") }
                     },
+                    onSaveTemplate = policyStore::saveRoutingTemplate,
+                    onDeleteTemplate = policyStore::deleteRoutingTemplate,
                 )
                 2 -> NodesScreen(
                     proxyFeatureEnabled = settings.proxyFeatureEnabled,
@@ -1001,6 +992,7 @@ private fun DualRouteApp(
                                     add("${summary.ruleCount} 条规则")
                                     if (summary.groupCount > 0) add("${summary.groupCount} 个策略组")
                                     if (summary.subscriptionCount > 0) add("${summary.subscriptionCount} 个订阅（请到节点页刷新拉取）")
+                                        if (summary.templateCount > 0) add("${summary.templateCount} 个策略模板")
                                 }
                                 snackbarHostState.showSnackbar("成功导入 ${parts.joinToString("、")}")
                             }.onFailure { err ->
@@ -1318,6 +1310,7 @@ private fun HomeScreen(
             val rawBoundRefs = remember(settings.rules) {
                 buildList {
                     for (r in settings.rules.values) {
+                        if (r.policy == AppNetworkPolicy.SYSTEM_DEFAULT) continue
                         if (r.wifiOutbound.type == OutboundType.PROXY) addAll(r.wifiOutbound.nodeIds)
                         if (r.cellularOutbound.type == OutboundType.PROXY) addAll(r.cellularOutbound.nodeIds)
                     }
@@ -1814,443 +1807,271 @@ private fun SmallTag(text: String) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppsScreen(
     apps: List<InstalledAppItem>,
     proxyFeatureEnabled: Boolean,
     proxyNodes: List<ProxyNodeConfig>,
     proxyGroups: List<ProxyGroupConfig>,
-    showSystemApps: Boolean,
+    routingTemplates: List<RoutingPolicyTemplate>,
     onRefreshApps: () -> Unit,
-    onSaveRule: (String, AppRoutingRule) -> Unit,
-    onBatchUpdatePolicy: (Set<String>, AppNetworkPolicy) -> Unit,
+    onSaveRule: suspend (String, AppRoutingRule) -> Unit,
+    onApplyBatchPatch: suspend (Set<String>, RoutingPolicyPatch) -> Unit,
+    onSaveTemplate: suspend (String?, String, AppRoutingRule) -> Unit,
+    onDeleteTemplate: suspend (String) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    var filterMode by remember { mutableStateOf(AppFilterMode.ALL) }
+    var category by remember { mutableStateOf(AppCategory.ALL) }
+    var subfilter by remember { mutableStateOf<AppNetworkPolicy?>(null) }
     var editingApp by remember { mutableStateOf<InstalledAppItem?>(null) }
     var batchMode by remember { mutableStateOf(false) }
     var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchEditorSelection by remember { mutableStateOf(emptySet<String>()) }
+    var templateSelection by remember { mutableStateOf(emptySet<String>()) }
+    var managingTemplates by remember { mutableStateOf(false) }
 
-    val filtered = remember(apps, query, filterMode) {
+    val referenceNames = remember(proxyNodes, proxyGroups) {
+        proxyNodes.associate { it.id to it.name } + proxyGroups.associate { it.refId to it.name }
+    }
+    val filtered = remember(apps, query, category, subfilter) {
+        val term = query.trim()
         apps.filter { app ->
-            val matchFilter = when (filterMode) {
-                AppFilterMode.ALL -> true
-                AppFilterMode.MANAGED -> app.policy != AppNetworkPolicy.SYSTEM_DEFAULT
-                AppFilterMode.CELLULAR_ONLY -> app.policy == AppNetworkPolicy.CELLULAR_ONLY
-                AppFilterMode.WIFI_ONLY -> app.policy == AppNetworkPolicy.WIFI_ONLY
-                AppFilterMode.PRIORITY -> app.policy == AppNetworkPolicy.WIFI_FIRST || app.policy == AppNetworkPolicy.CELLULAR_FIRST
-                AppFilterMode.BLOCK -> app.policy == AppNetworkPolicy.BLOCK_ALL
-            }
-            val matchQuery = query.isBlank() ||
-                app.label.contains(query, ignoreCase = true) ||
-                app.packageName.contains(query, ignoreCase = true)
+            val matchFilter = (category == AppCategory.ALL || app.policy.category() == category) &&
+                (subfilter == null || app.policy == subfilter)
+            val matchQuery = term.isEmpty() ||
+                app.label.contains(term, ignoreCase = true) ||
+                app.packageName.contains(term, ignoreCase = true)
             matchFilter && matchQuery
         }
     }
+    val visibleIds = remember(filtered) { filtered.mapTo(HashSet()) { it.packageName } }
+    val hiddenSelection = selectedPkgs.count { it !in visibleIds }
 
+    fun finishBatch() {
+        selectedPkgs = emptySet()
+        batchMode = false
+    }
+
+    val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp),
         ) {
-            OutlinedTextField(
+            TextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜索应用名称或包名...") },
+                placeholder = {
+                    Text("搜索应用名称或包名…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
                         IconButton(onClick = { query = "" }) {
                             Icon(Icons.Rounded.Close, contentDescription = "清除")
                         }
                     }
-                },
+                } else null,
                 singleLine = true,
-                shape = RoundedCornerShape(28.dp),
+                shape = CircleShape,
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = colors.surfaceContainerHigh,
+                    unfocusedContainerColor = colors.surfaceContainer,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                ),
                 modifier = Modifier.weight(1f),
             )
-            IconButton(
-                onClick = {
-                    batchMode = !batchMode
-                    if (!batchMode) selectedPkgs = emptySet()
-                },
-            ) {
+            IconButton(onClick = {
+                if (batchMode) finishBatch() else batchMode = true
+            }) {
                 Icon(
                     Icons.Rounded.Checklist,
                     contentDescription = "批量设置策略",
-                    tint = if (batchMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = if (batchMode) colors.primary else colors.onSurfaceVariant,
                 )
             }
             IconButton(onClick = onRefreshApps) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新应用列表")
+                Icon(Icons.Rounded.Refresh, contentDescription = "刷新应用列表", tint = colors.onSurfaceVariant)
             }
         }
-
         if (batchMode) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            "批量模式 · 已选 ${selectedPkgs.size} 个应用",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(
-                                onClick = {
-                                    val visibleIds = filtered.mapTo(HashSet()) { it.packageName }
-                                    selectedPkgs = if (selectedPkgs.containsAll(visibleIds)) emptySet() else selectedPkgs + visibleIds
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) { Text("全选当前") }
-                            TextButton(
-                                onClick = {
-                                    batchMode = false
-                                    selectedPkgs = emptySet()
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) { Text("完成") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("已选 ${selectedPkgs.size} 个应用", style = MaterialTheme.typography.labelLarge)
+                        if (hiddenSelection > 0) {
+                            Text("$hiddenSelection 个不在当前结果", style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    ) {
-                        AppNetworkPolicy.entries.forEach { p ->
-                            FilledTonalButton(
-                                enabled = selectedPkgs.isNotEmpty(),
-                                onClick = {
-                                    onBatchUpdatePolicy(selectedPkgs, p)
-                                    selectedPkgs = emptySet()
-                                    batchMode = false
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(p.shortZh, style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
+                    val allVisibleSelected = visibleIds.isNotEmpty() && selectedPkgs.containsAll(visibleIds)
+                    TextButton(
+                        enabled = visibleIds.isNotEmpty(),
+                        onClick = {
+                            selectedPkgs = if (allVisibleSelected) selectedPkgs - visibleIds else selectedPkgs + visibleIds
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                    ) { Text(if (allVisibleSelected) "取消当前全选" else "全选当前") }
+                    TextButton(onClick = { finishBatch() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("完成")
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = selectedPkgs.isNotEmpty(),
+                        onClick = { batchEditorSelection = selectedPkgs },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("批量配置") }
+                    OutlinedButton(
+                        enabled = selectedPkgs.isNotEmpty(),
+                        onClick = { templateSelection = selectedPkgs },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("应用模板") }
+                }
+            }
+        } else {
+            TextButton(onClick = { managingTemplates = true }, modifier = Modifier.align(Alignment.End).padding(end = 8.dp)) {
+                Icon(Icons.AutoMirrored.Outlined.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("策略模板")
             }
         }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-        ) {
-            AppFilterMode.entries.forEach { mode ->
-                val count = when (mode) {
-                    AppFilterMode.ALL -> apps.size
-                    AppFilterMode.MANAGED -> apps.count { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
-                    AppFilterMode.CELLULAR_ONLY -> apps.count { it.policy == AppNetworkPolicy.CELLULAR_ONLY }
-                    AppFilterMode.WIFI_ONLY -> apps.count { it.policy == AppNetworkPolicy.WIFI_ONLY }
-                    AppFilterMode.PRIORITY -> apps.count {
-                        it.policy == AppNetworkPolicy.WIFI_FIRST || it.policy == AppNetworkPolicy.CELLULAR_FIRST
-                    }
-                    AppFilterMode.BLOCK -> apps.count { it.policy == AppNetworkPolicy.BLOCK_ALL }
-                }
-                FilterChip(
-                    selected = filterMode == mode,
-                    onClick = { filterMode = mode },
-                    label = { Text("${mode.labelZh} ($count)") },
-                )
-            }
-        }
-
-        if (showSystemApps) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "提示：若海外 App 登录/推送异常，可搜索并配置 Google Play Services (GMS)。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        }
+        AppPolicyFilters(
+            category = category,
+            subfilter = subfilter,
+            resultCount = filtered.size,
+            onCategorySelected = {
+                category = it
+                subfilter = null
+            },
+            onSubfilterSelected = { subfilter = it },
+        )
 
         LazyColumn(
             contentPadding = PaddingValues(bottom = 24.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
             items(filtered, key = { it.packageName }) { app ->
-                val visual = policyVisualFor(app.policy, MaterialTheme.colorScheme)
-                val isChecked = app.packageName in selectedPkgs
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (batchMode) {
-                                selectedPkgs = if (isChecked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
-                            } else {
-                                editingApp = app
-                            }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    if (batchMode) {
-                        Checkbox(checked = isChecked, onCheckedChange = null)
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    InstalledAppIcon(
-                        packageName = app.packageName,
-                        label = app.label,
-                        size = 44.dp,
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = app.label,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = app.packageName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) {
-                            AppLiveTrafficLine(uid = app.uid)
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = visual.containerColor,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                        ) {
-                            Icon(
-                                imageVector = visual.icon,
-                                contentDescription = null,
-                                tint = visual.contentColor,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (proxyFeatureEnabled && app.rule.hasProxyOutbound) {
-                                    "${app.policy.shortZh}·代理"
-                                } else {
-                                    app.policy.shortZh
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = visual.contentColor,
-                            )
-                        }
-                    }
+                val checked = app.packageName in selectedPkgs
+                val toggleSelection = {
+                    selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
                 }
+                val summary = remember(app.rule, proxyFeatureEnabled, referenceNames) {
+                    summarizeAppPolicy(app.rule, proxyFeatureEnabled, referenceNames)
+                }
+                ListItem(
+                    headlineContent = {
+                        Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    },
+                    supportingContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                app.packageName, style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                if (summary.showNetworkRole) "主：${summary.primary}" else summary.primary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (summary.showNetworkRole) colors.primary else colors.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            summary.backup?.let {
+                                Text("备：$it", style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
+                        }
+                    },
+                    leadingContent = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (batchMode) Checkbox(checked = checked, onCheckedChange = { toggleSelection() })
+                            InstalledAppIcon(packageName = app.packageName, label = app.label, size = 40.dp)
+                        }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        when {
+                            !batchMode -> editingApp = app
+                            checked -> batchEditorSelection = selectedPkgs
+                            else -> toggleSelection()
+                        }
+                    },
+                )
                 HorizontalDivider(
-                    modifier = Modifier.padding(start = 72.dp, end = 16.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(start = if (batchMode) 112.dp else 72.dp, end = 16.dp),
+                    color = colors.outlineVariant,
                 )
             }
         }
     }
 
     editingApp?.let { app ->
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        var draftPolicy by remember(app.packageName) { mutableStateOf(app.rule.policy) }
-        var draftWifiIds by remember(app.packageName) {
-            mutableStateOf(
-                if (app.rule.wifiOutbound.type == OutboundType.PROXY) app.rule.wifiOutbound.nodeIds else emptyList()
-            )
-        }
-        var draftCellIds by remember(app.packageName) {
-            mutableStateOf(
-                if (app.rule.cellularOutbound.type == OutboundType.PROXY) app.rule.cellularOutbound.nodeIds else emptyList()
-            )
-        }
-        var draftFallback by remember(app.packageName) { mutableStateOf(app.rule.fallbackOnProxyFailure) }
-
-        val showWifiSlot = proxyFeatureEnabled && draftPolicy in setOf(
-            AppNetworkPolicy.WIFI_ONLY, AppNetworkPolicy.WIFI_FIRST, AppNetworkPolicy.CELLULAR_FIRST
+        RoutingRuleEditor(
+            title = app.label,
+            subtitle = "${app.packageName} · UID ${app.uid}",
+            initial = RoutingPolicyPatch.fromRule(app.rule),
+            confirmLabel = "保存策略",
+            proxyEnabled = proxyFeatureEnabled,
+            nodes = proxyNodes,
+            groups = proxyGroups,
+            onDismiss = { editingApp = null },
+            onConfirm = { patch, _ ->
+                onSaveRule(app.packageName, checkNotNull(patch.asCompleteRule()))
+                editingApp = null
+            },
         )
-        val showCellSlot = proxyFeatureEnabled && draftPolicy in setOf(
-            AppNetworkPolicy.CELLULAR_ONLY, AppNetworkPolicy.WIFI_FIRST, AppNetworkPolicy.CELLULAR_FIRST
-        )
-        val showFallbackToggle = proxyFeatureEnabled && (
-            (draftPolicy == AppNetworkPolicy.WIFI_FIRST && draftWifiIds.isNotEmpty()) ||
-                (draftPolicy == AppNetworkPolicy.CELLULAR_FIRST && draftCellIds.isNotEmpty())
-            )
+    }
 
-        ModalBottomSheet(
-            onDismissRequest = { editingApp = null },
-            sheetState = sheetState,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    InstalledAppIcon(packageName = app.packageName, label = app.label, size = 44.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(app.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "${app.packageName} · UID ${app.uid}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                AppNetworkPolicy.entries.forEach { policy ->
-                    val vis = policyVisualFor(policy, MaterialTheme.colorScheme)
-                    val selected = draftPolicy == policy
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (selected) vis.containerColor.copy(alpha = 0.55f) else Color.Transparent,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                if (!proxyFeatureEnabled) {
-                                    onSaveRule(app.packageName, AppRoutingRule(policy = policy))
-                                    editingApp = null
-                                } else {
-                                    draftPolicy = policy
-                                }
-                            },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = vis.icon,
-                                contentDescription = null,
-                                tint = vis.contentColor,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(policy.labelZh, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                                Text(
-                                    policy.descriptionZh,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (selected) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = "已选",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (showWifiSlot || showCellSlot) {
-                    Spacer(Modifier.height(12.dp))
-                    HorizontalDivider()
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "分网卡出站绑定（独立于基础策略）",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    if (showWifiSlot) {
-                        NodePickerInline(
-                            label = "Wi-Fi 出站方式",
-                            nodes = proxyNodes,
-                            groups = proxyGroups,
-                            selectedNodeIds = draftWifiIds,
-                            onChange = { draftWifiIds = it },
-                        )
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    if (showCellSlot) {
-                        NodePickerInline(
-                            label = "移动数据 / 漫游出站方式",
-                            nodes = proxyNodes,
-                            groups = proxyGroups,
-                            selectedNodeIds = draftCellIds,
-                            onChange = { draftCellIds = it },
-                        )
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    if (showFallbackToggle) {
-                        SettingSwitchRow(
-                            title = "代理故障时允许回退备选网络",
-                            subtitle = "开启：代理全故障时自动切到漫游/备选网络；关闭：直接断网，不走直连也不耗备选流量",
-                            checked = draftFallback,
-                            onCheckedChange = { draftFallback = it },
-                        )
-                    }
-                }
-
-                if (proxyFeatureEnabled) {
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = {
-                            val wifiRef = if (draftWifiIds.isNotEmpty()) {
-                                OutboundRef(OutboundType.PROXY, draftWifiIds)
-                            } else OutboundRef(OutboundType.DIRECT)
-                            val cellRef = if (draftCellIds.isNotEmpty()) {
-                                OutboundRef(OutboundType.PROXY, draftCellIds)
-                            } else OutboundRef(OutboundType.DIRECT)
-                            onSaveRule(
-                                app.packageName,
-                                AppRoutingRule(
-                                    policy = draftPolicy,
-                                    wifiOutbound = wifiRef,
-                                    cellularOutbound = cellRef,
-                                    fallbackOnProxyFailure = draftFallback,
-                                ),
-                            )
-                            editingApp = null
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("保存策略")
-                    }
-                }
-            }
+    if (batchEditorSelection.isNotEmpty()) {
+        val targets = batchEditorSelection
+        val hidden = targets.count { it !in visibleIds }
+        val initial = remember(targets, apps) {
+            apps.filter { it.packageName in targets }.map { it.rule }.commonRuleValues()
         }
+        RoutingRuleEditor(
+            title = "批量配置",
+            subtitle = if (hidden > 0) "已选 ${targets.size} 个应用，其中 $hidden 个不在当前结果。"
+            else "已选 ${targets.size} 个应用",
+            initial = initial,
+            confirmLabel = "应用至 ${targets.size} 个应用",
+            proxyEnabled = proxyFeatureEnabled,
+            nodes = proxyNodes,
+            groups = proxyGroups,
+            batch = true,
+            onDismiss = { batchEditorSelection = emptySet() },
+            onConfirm = { patch, _ ->
+                onApplyBatchPatch(targets, patch)
+                batchEditorSelection = emptySet()
+                finishBatch()
+            },
+        )
+    }
+
+    if (managingTemplates || templateSelection.isNotEmpty()) {
+        val targets = templateSelection
+        RoutingTemplatesSheet(
+            templates = routingTemplates,
+            proxyEnabled = proxyFeatureEnabled,
+            nodes = proxyNodes,
+            groups = proxyGroups,
+            onDismiss = {
+                managingTemplates = false
+                templateSelection = emptySet()
+            },
+            onSave = onSaveTemplate,
+            onDelete = onDeleteTemplate,
+            selectionCount = targets.size,
+            hiddenCount = targets.count { it !in visibleIds },
+            onApply = { patch ->
+                onApplyBatchPatch(targets, patch)
+                templateSelection = emptySet()
+                finishBatch()
+            },
+        )
     }
 }
 
