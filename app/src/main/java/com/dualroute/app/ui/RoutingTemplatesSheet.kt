@@ -134,6 +134,14 @@ internal fun RoutingTemplatesSheet(
                 val invalid = patch.hasUnavailableReference(names.keys)
                 ListItem(
                     headlineContent = { TemplateTitle(template) },
+                    trailingContent = if (choosing) null else ({
+                        androidx.compose.runtime.key(template.id) {
+                            ActionMenu("模板", enabled = !saving,
+                                onEdit = { draft = TemplateDraft(template.id, template.name, template.rule) },
+                                onCopy = { draft = TemplateDraft(null, "${template.name.take(57)} 副本", template.rule) },
+                                requestDelete = { deleteTarget = template })
+                        }
+                    }),
                     supportingContent = {
                         Column {
                             TemplateRoutes(template, names, probeMinutes)
@@ -145,19 +153,6 @@ internal fun RoutingTemplatesSheet(
                         else draft = TemplateDraft(template.id, template.name, template.rule)
                     },
                 )
-                if (!choosing) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
-                            enabled = !saving,
-                            onClick = { draft = TemplateDraft(template.id, template.name, template.rule) },
-                        ) { Text("编辑") }
-                        TextButton(
-                            enabled = !saving,
-                            onClick = { draft = TemplateDraft(null, "${template.name.take(57)} 副本", template.rule) },
-                        ) { Text("复制") }
-                        TextButton(enabled = !saving, onClick = { deleteTarget = template }) { Text("删除") }
-                    }
-                }
                 HorizontalDivider()
             }
             if (choosing && selected != null) {

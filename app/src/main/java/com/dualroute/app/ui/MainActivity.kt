@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -19,10 +21,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -87,7 +102,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -111,7 +125,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -467,8 +487,47 @@ private fun DualRouteApp(
         }
     }
 
-    LaunchedEffect(settings.showSystemApps) {
-        rawApps = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
+    // Keep only a dirty revision while the activity is stopped. Re-entering a tab
+    // or resuming without package changes should not enumerate installed apps.
+    var appRevision by remember { mutableIntStateOf(0) }
+    var loadedAppsKey by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
+    var refreshingApps by remember { mutableStateOf(false) }
+    DisposableEffect(context) {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
+                    intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+                intent.data?.schemeSpecificPart?.let { AppIconMemoryCache.cache.remove(it) }
+                appRevision++
+            }
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+    val appLoadKey = appRevision to settings.showSystemApps
+    LaunchedEffect(appLoadKey, visible) {
+        if (!visible || loadedAppsKey == appLoadKey) return@LaunchedEffect
+        try {
+            if (loadedAppsKey != null && !refreshingApps) kotlinx.coroutines.delay(300)
+            val result = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
+            if (appRevision == appLoadKey.first) {
+                rawApps = result
+                loadedAppsKey = appLoadKey
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            scope.launch { snackbarHostState.showSnackbar("应用列表刷新失败，请下拉重试") }
+        } finally {
+            if (appRevision == appLoadKey.first) refreshingApps = false
+        }
     }
 
     LaunchedEffect(storeHealth.status, settings.rules, settings.routingTemplates) {
@@ -709,71 +768,93 @@ private fun DualRouteApp(
                     }
                 }
                 NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = {
-                        Icon(
-                            imageVector = if (selectedTab == 0) Icons.Rounded.Dashboard else Icons.Outlined.Dashboard,
-                            contentDescription = "状态",
+                    val position by animateFloatAsState(selectedTab.toFloat(), tween(255), label = "navigation")
+                    val indicator = MaterialTheme.colorScheme.secondaryContainer
+                    val itemColors = NavigationBarItemDefaults.colors(indicatorColor = Color.Transparent)
+                    Row(Modifier.fillMaxWidth().drawBehind {
+                        val step = size.width / 5
+                        val x = (position + 0.5f) * step
+                        val center = if (layoutDirection == LayoutDirection.Rtl) size.width - x else x
+                        val width = minOf(step - 4.dp.toPx(), 64.dp.toPx())
+                        drawRoundRect(indicator, Offset(center - width / 2, 12.dp.toPx()),
+                            Size(width, 32.dp.toPx()), CornerRadius(16.dp.toPx()))
+                    }) {
+                        NavigationBarItem(
+                            colors = itemColors,
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 0) Icons.Rounded.Dashboard else Icons.Outlined.Dashboard,
+                                    contentDescription = "状态",
+                                )
+                            },
+                            label = { Text("状态") },
                         )
-                    },
-                    label = { Text("状态") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = {
-                        Icon(
-                            imageVector = if (selectedTab == 1) Icons.Rounded.Apps else Icons.Outlined.Apps,
-                            contentDescription = "应用",
+                        NavigationBarItem(
+                            colors = itemColors,
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 1) Icons.Rounded.Apps else Icons.Outlined.Apps,
+                                    contentDescription = "应用",
+                                )
+                            },
+                            label = { Text("应用") },
                         )
-                    },
-                    label = { Text("应用") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = {
-                        Icon(
-                            imageVector = if (selectedTab == 2) Icons.Rounded.Hub else Icons.Outlined.Hub,
-                            contentDescription = "节点",
+                        NavigationBarItem(
+                            colors = itemColors,
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 2) Icons.Rounded.Hub else Icons.Outlined.Hub,
+                                    contentDescription = "节点",
+                                )
+                            },
+                            label = { Text("节点") },
                         )
-                    },
-                    label = { Text("节点") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    icon = {
-                        Icon(
-                            imageVector = if (selectedTab == 3) Icons.AutoMirrored.Rounded.ReceiptLong else Icons.AutoMirrored.Outlined.ReceiptLong,
-                            contentDescription = "日志",
+                        NavigationBarItem(
+                            colors = itemColors,
+                            selected = selectedTab == 3,
+                            onClick = { selectedTab = 3 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 3) Icons.AutoMirrored.Rounded.ReceiptLong else Icons.AutoMirrored.Outlined.ReceiptLong,
+                                    contentDescription = "日志",
+                                )
+                            },
+                            label = { Text("日志") },
                         )
-                    },
-                    label = { Text("日志") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
-                    icon = {
-                        Icon(
-                            imageVector = if (selectedTab == 4) Icons.Rounded.Tune else Icons.Outlined.Tune,
-                            contentDescription = "设置",
+                        NavigationBarItem(
+                            colors = itemColors,
+                            selected = selectedTab == 4,
+                            onClick = { selectedTab = 4 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 4) Icons.Rounded.Tune else Icons.Outlined.Tune,
+                                    contentDescription = "设置",
+                                )
+                            },
+                            label = { Text("设置") },
                         )
-                    },
-                    label = { Text("设置") },
-                )
-            }
+                    }
+                }
             }
         },
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            when (selectedTab) {
+        AnimatedContent(
+            targetState = selectedTab,
+            modifier = Modifier.fillMaxSize().padding(padding),
+            transitionSpec = {
+                val sign = if (targetState > initialState) 1 else -1
+                (fadeIn(tween(155)) + slideInHorizontally(tween(180)) { sign * it / 24 }) togetherWith
+                    fadeOut(tween(85))
+            },
+            label = "page",
+        ) { page ->
+            when (page) {
                 0 -> HomeScreen(
                     settings = settings,
                     onToggle = onToggleService,
@@ -787,10 +868,11 @@ private fun DualRouteApp(
                     proxyGroups = proxyGroups,
                     routingTemplates = settings.routingTemplates,
                     probeMinutes = settings.probeMinutes,
+                    refreshingApps = refreshingApps,
                     onRefreshApps = {
-                        scope.launch {
-                            rawApps = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
-                            snackbarHostState.showSnackbar("已刷新应用列表 (${apps.size})")
+                        if (!refreshingApps) {
+                            refreshingApps = true
+                            appRevision++
                         }
                     },
                     onSaveRule = { pkg, rule -> saveRules(setOf(pkg), RoutingPolicyPatch.fromRule(rule)) },
@@ -799,6 +881,7 @@ private fun DualRouteApp(
                     onDeleteTemplate = policyStore::deleteRoutingTemplate,
                 )
                 2 -> NodesScreen(
+                    usage = CatalogUsage(proxyNodes, proxyGroups, settings.rules, settings.routingTemplates),
                     nodes = proxyNodes,
                     groups = proxyGroups,
                     subscriptions = subscriptions,
@@ -1018,7 +1101,7 @@ private fun DualRouteApp(
                         scope.launch { policyStore.setShowSystemApps(enabled) }
                     },
                     backupControls = {
-                        BackupControls(nodeStore, policyStore, onConfigChanged) { snackbarHostState.showSnackbar(it) }
+                        BackupControls(nodeStore, onConfigChanged) { snackbarHostState.showSnackbar(it) }
                     },
                     onResetAll = {
                         scope.launch {
@@ -1208,7 +1291,7 @@ private fun HomeScreen(
                         ) {
                             Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (state.running) "停止服务" else "启动路由服务")
+                            Text(if (state.running) "停止服务" else "启动路由")
                         }
                         FilledTonalButton(
                             onClick = onGoApps,
@@ -1813,6 +1896,7 @@ private fun SmallTag(text: String) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppsScreen(
     apps: List<InstalledAppItem>,
@@ -1820,6 +1904,7 @@ private fun AppsScreen(
     proxyGroups: List<ProxyGroupConfig>,
     routingTemplates: List<RoutingPolicyTemplate>,
     probeMinutes: Int,
+    refreshingApps: Boolean,
     onRefreshApps: () -> Unit,
     onSaveRule: suspend (String, AppRoutingRule) -> Unit,
     onApplyBatchPatch: suspend (Set<String>, RoutingPolicyPatch) -> Unit,
@@ -1836,6 +1921,14 @@ private fun AppsScreen(
     var templateSelection by remember { mutableStateOf(emptySet<String>()) }
     var managingTemplates by remember { mutableStateOf(false) }
 
+    LaunchedEffect(apps) {
+        // Only prune packages gone from the full list, never from a search or a category.
+        val present = apps.mapTo(hashSetOf()) { it.packageName }
+        selectedPkgs = selectedPkgs.intersect(present)
+        if (!present.containsAll(batchEditorSelection)) batchEditorSelection = emptySet()
+        if (!present.containsAll(templateSelection)) templateSelection = emptySet()
+        editingApp?.let { if (it.packageName !in present) editingApp = null }
+    }
     val referenceNames = remember(proxyNodes, proxyGroups) {
         proxyNodes.associate { it.id to it.name } + proxyGroups.associate { it.refId to it.name }
     }
@@ -1862,13 +1955,18 @@ private fun AppsScreen(
     Column(Modifier.fillMaxSize()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
+            IconButton(onClick = { if (batchMode) finishBatch() else batchMode = true }) {
+                Icon(Icons.Rounded.Checklist,
+                    contentDescription = if (batchMode) "退出批量选择" else "批量选择",
+                    tint = if (batchMode) colors.primary else colors.onSurfaceVariant)
+            }
             TextField(
                 value = query,
                 onValueChange = { query = it },
                 placeholder = {
-                    Text("搜索应用名称或包名…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("搜索应用或包名", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = if (query.isNotEmpty()) {
@@ -1888,61 +1986,48 @@ private fun AppsScreen(
                 ),
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = {
-                if (batchMode) finishBatch() else batchMode = true
-            }) {
-                Icon(
-                    Icons.Rounded.Checklist,
-                    contentDescription = "批量设置策略",
-                    tint = if (batchMode) colors.primary else colors.onSurfaceVariant,
-                )
-            }
-            IconButton(onClick = onRefreshApps) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新应用列表", tint = colors.onSurfaceVariant)
+            IconButton(onClick = { managingTemplates = true }) {
+                Icon(Icons.Rounded.Layers, contentDescription = "策略模板", tint = colors.onSurfaceVariant)
             }
         }
-        if (batchMode) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("已选 ${selectedPkgs.size} 个应用", style = MaterialTheme.typography.labelLarge)
-                        if (hiddenSelection > 0) {
-                            Text("$hiddenSelection 个不在当前结果", style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.fillMaxWidth().animateContentSize(tween(205))) {
+            if (batchMode) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("已选 ${selectedPkgs.size} 个应用", style = MaterialTheme.typography.labelLarge)
+                            if (hiddenSelection > 0) {
+                                Text("$hiddenSelection 个不在当前结果", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        val allVisibleSelected = visibleIds.isNotEmpty() && selectedPkgs.containsAll(visibleIds)
+                        TextButton(
+                            enabled = visibleIds.isNotEmpty(),
+                            onClick = {
+                                selectedPkgs = if (allVisibleSelected) selectedPkgs - visibleIds else selectedPkgs + visibleIds
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        ) { Text(if (allVisibleSelected) "取消当前全选" else "全选当前") }
+                        TextButton(onClick = { finishBatch() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            Text("完成")
                         }
                     }
-                    val allVisibleSelected = visibleIds.isNotEmpty() && selectedPkgs.containsAll(visibleIds)
-                    TextButton(
-                        enabled = visibleIds.isNotEmpty(),
-                        onClick = {
-                            selectedPkgs = if (allVisibleSelected) selectedPkgs - visibleIds else selectedPkgs + visibleIds
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) { Text(if (allVisibleSelected) "取消当前全选" else "全选当前") }
-                    TextButton(onClick = { finishBatch() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        Text("完成")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = selectedPkgs.isNotEmpty(),
+                            onClick = { batchEditorSelection = selectedPkgs },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("批量配置") }
+                        OutlinedButton(
+                            enabled = selectedPkgs.isNotEmpty(),
+                            onClick = { templateSelection = selectedPkgs },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("应用模板") }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        enabled = selectedPkgs.isNotEmpty(),
-                        onClick = { batchEditorSelection = selectedPkgs },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("批量配置") }
-                    OutlinedButton(
-                        enabled = selectedPkgs.isNotEmpty(),
-                        onClick = { templateSelection = selectedPkgs },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("应用模板") }
-                }
-            }
-        } else {
-            TextButton(onClick = { managingTemplates = true }, modifier = Modifier.align(Alignment.End).padding(end = 8.dp)) {
-                Icon(Icons.AutoMirrored.Outlined.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("策略模板")
             }
         }
 
@@ -1957,56 +2042,67 @@ private fun AppsScreen(
             onSubfilterSelected = { subfilter = it },
         )
 
-        LazyColumn(
-            contentPadding = PaddingValues(bottom = 24.dp),
-            modifier = Modifier.fillMaxSize(),
+        PullToRefreshBox(
+            isRefreshing = refreshingApps,
+            onRefresh = onRefreshApps,
+            modifier = Modifier.fillMaxWidth().weight(1f),
         ) {
-            items(filtered, key = { it.packageName }) { app ->
-                val checked = app.packageName in selectedPkgs
-                val toggleSelection = {
-                    selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 24.dp),
+                modifier = Modifier.fillMaxSize().semantics {
+                    customActions = listOf(CustomAccessibilityAction("刷新应用列表") {
+                        onRefreshApps()
+                        true
+                    })
+                },
+            ) {
+                items(filtered, key = { it.packageName }) { app ->
+                    val checked = app.packageName in selectedPkgs
+                    val toggleSelection = {
+                        selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+                    }
+                    val summary = remember(app.rule, referenceNames) {
+                        summarizeAppPolicy(app.rule, true, referenceNames)
+                    }
+                    ListItem(
+                        headlineContent = {
+                            Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    app.packageName, style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                                if (app.sharedCount > 1) Text(
+                                    if (app.sharedConflict) "共享 UID 策略冲突 · 暂时阻断" else "${app.sharedCount} 个应用共享 UID",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (app.sharedConflict) colors.error else colors.onSurfaceVariant,
+                                )
+                                PolicyPills(app.policy, summary)
+                                if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
+                            }
+                        },
+                        leadingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (batchMode) Checkbox(checked = checked, onCheckedChange = { toggleSelection() })
+                                InstalledAppIcon(packageName = app.packageName, label = app.label, size = 40.dp)
+                            }
+                        },
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        modifier = Modifier.clickable {
+                            when {
+                                !batchMode -> editingApp = app
+                                checked -> batchEditorSelection = selectedPkgs
+                                else -> toggleSelection()
+                            }
+                        },
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = if (batchMode) 112.dp else 72.dp, end = 16.dp),
+                        color = colors.outlineVariant,
+                    )
                 }
-                val summary = remember(app.rule, referenceNames) {
-                    summarizeAppPolicy(app.rule, true, referenceNames)
-                }
-                ListItem(
-                    headlineContent = {
-                        Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    },
-                    supportingContent = {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                app.packageName, style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
-                            if (app.sharedCount > 1) Text(
-                                if (app.sharedConflict) "共享 UID 策略冲突 · 暂时阻断" else "${app.sharedCount} 个应用共享 UID",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (app.sharedConflict) colors.error else colors.onSurfaceVariant,
-                            )
-                            PolicyPills(app.policy, summary)
-                            if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
-                        }
-                    },
-                    leadingContent = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (batchMode) Checkbox(checked = checked, onCheckedChange = { toggleSelection() })
-                            InstalledAppIcon(packageName = app.packageName, label = app.label, size = 40.dp)
-                        }
-                    },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable {
-                        when {
-                            !batchMode -> editingApp = app
-                            checked -> batchEditorSelection = selectedPkgs
-                            else -> toggleSelection()
-                        }
-                    },
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = if (batchMode) 112.dp else 72.dp, end = 16.dp),
-                    color = colors.outlineVariant,
-                )
             }
         }
     }
@@ -2044,7 +2140,6 @@ private fun AppsScreen(
             nodes = proxyNodes,
             groups = proxyGroups,
             batch = true,
-            batchRules = rules,
             onDismiss = { batchEditorSelection = emptySet() },
             onConfirm = { patch, _ ->
                 onApplyBatchPatch(targets, patch)
@@ -2202,20 +2297,9 @@ private fun LogsScreen(uidToLabel: Map<Int, String>) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-        ) {
-            LogFilterMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = filterMode == mode,
-                    onClick = { filterMode = mode },
-                    label = { Text(mode.labelZh) },
-                )
-            }
+        SlidingChoices(LogFilterMode.entries.map { it.labelZh }, filterMode.ordinal,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            filterMode = LogFilterMode.entries[it]
         }
 
         Row(
@@ -2412,7 +2496,7 @@ private fun SettingsScreen(
                     Text("路由与显示设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
                     SettingSwitchRow(
-                        title = "首选网络恢复后重置旧连接",
+                        title = "回切时重置旧连接",
                         subtitle = "首选网络或代理稳定恢复且出站可用后，主动断开备用出口上的旧连接",
                         checked = settings.resetFallbackOnRecovery,
                         onCheckedChange = onToggleResetFallback,
@@ -2420,7 +2504,7 @@ private fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     SettingSwitchRow(
-                        title = "局域网直连绕过 (LAN Bypass)",
+                        title = "局域网直连",
                         subtitle = "允许 Wi-Fi 类策略直连 192.168.x.x 等局域网（便于访问随身 Wi-Fi 后台；不影响「仅移动数据」与「禁止联网」）",
                         checked = settings.lanBypassEnabled,
                         onCheckedChange = onToggleLanBypass,
@@ -2535,12 +2619,13 @@ private fun SettingsScreen(
                                     .fillMaxWidth(),
                             )
                             ExposedDropdownMenu(
+                                shape = menuShape, shadowElevation = 3.dp,
                                 expanded = delayMenuExpanded,
                                 onDismissRequest = { delayMenuExpanded = false },
                             ) {
                                 PolicyStore.AUTO_START_DELAY_OPTIONS_SEC.forEach { sec ->
                                     DropdownMenuItem(
-                                        text = { Text(delayLabel(sec)) },
+                                        text = { Text(delayLabel(sec)) }, modifier = Modifier.menuChoice(settings.autoStartDelaySec == sec),
                                         onClick = {
                                             delayMenuExpanded = false
                                             onSelectAutoStartDelay(sec)
@@ -2790,13 +2875,13 @@ private fun SettingSwitchRow(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().toggleable(checked, role = androidx.compose.ui.semantics.Role.Switch, onValueChange = onCheckedChange).padding(vertical = 6.dp),
     ) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -2873,7 +2958,8 @@ private fun DnsSelectorDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (selectedKey == opt.key) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                             .clickable {
                                 if (opt.isCustom) {
                                     selectedKey = opt.key

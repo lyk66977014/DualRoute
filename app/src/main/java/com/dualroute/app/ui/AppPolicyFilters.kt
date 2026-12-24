@@ -16,13 +16,17 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRowDefaults
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -64,12 +68,9 @@ internal fun AppPolicyFilters(
     }
     val tabWidths = categoryLabels.map { maxOf(48.dp, textWidth(it, typography.titleSmall) + 8.dp) }
     val tabContentWidth = tabWidths.fold(0.dp) { total, width -> total + width }
-    val segmentWidths = segments.mapIndexed { index, option ->
-        val checkWidth = if (option == subfilter) SegmentedButtonDefaults.IconSize + 8.dp else 0.dp
-        // Material3 1.3 uses 12 dp text-button insets on both sides of the segment.
-        maxOf(64.dp, textWidth(segmentLabels[index], typography.labelLarge) + checkWidth + 24.dp)
-    }
-    val segmentWidth = segmentWidths.fold(0.dp) { total, width -> total + width }
+    val segmentWidth = (segmentLabels.maxOfOrNull {
+        maxOf(66.dp, textWidth(it, typography.labelLarge) + 12.dp)
+    } ?: 0.dp) * segments.size + 8.dp
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -88,16 +89,22 @@ internal fun AppPolicyFilters(
                     }
                 }
             } else {
+                val center = (tabWidths.take(category.ordinal).sumOf { it.value.toDouble() }.toFloat() +
+                    tabWidths[category.ordinal].value / 2) / tabContentWidth.value
+                val progress by animateFloatAsState(center, tween(210), label = "category")
                 Row(
                     Modifier.horizontalScroll(rememberScrollState())
                         .width(maxOf(maxWidth, tabContentWidth))
-                        .selectableGroup(),
+                        .drawBehind {
+                            val x = (if (layoutDirection == LayoutDirection.Rtl) 1f - progress else progress) * size.width
+                            drawRoundRect(colors.primary, Offset(x - 12.dp.toPx(), size.height - 3.dp.toPx()),
+                                Size(24.dp.toPx(), 3.dp.toPx()), CornerRadius(1.5.dp.toPx()))
+                        }.selectableGroup(),
                 ) {
                     categories.forEachIndexed { index, item ->
                         CategoryTab(
                             categoryLabels[index], category == item, { onCategorySelected(item) },
                             modifier = Modifier.weight(tabWidths[index].value),
-                            ownIndicator = true,
                         )
                     }
                 }
@@ -117,16 +124,8 @@ internal fun AppPolicyFilters(
             }
             val segmentControl: @Composable (Modifier) -> Unit = { modifier ->
                 if (segments.isNotEmpty()) {
-                    SingleChoiceSegmentedButtonRow(modifier = modifier) {
-                        segments.forEachIndexed { index, option ->
-                            SegmentedButton(
-                                selected = subfilter == option,
-                                onClick = { onSubfilterSelected(option) },
-                                shape = SegmentedButtonDefaults.itemShape(index, segments.size),
-                                modifier = Modifier.weight(segmentWidths[index].value),
-                                label = { Text(segmentLabels[index], maxLines = 1, softWrap = false) },
-                            )
-                        }
+                    SlidingChoices(segmentLabels, segments.indexOf(subfilter), modifier) {
+                        onSubfilterSelected(segments[it])
                     }
                 }
             }
@@ -159,7 +158,6 @@ private fun CategoryTab(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    ownIndicator: Boolean = false,
 ) {
     Tab(
         selected = selected,
@@ -170,9 +168,6 @@ private fun CategoryTab(
     ) {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
             Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, softWrap = false)
-            if (ownIndicator && selected) {
-                TabRowDefaults.PrimaryIndicator(Modifier.align(Alignment.BottomCenter), width = 24.dp)
-            }
         }
     }
 }

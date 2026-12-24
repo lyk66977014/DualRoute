@@ -1,6 +1,24 @@
 package com.dualroute.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,21 +28,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -38,7 +50,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.dualroute.app.model.AppNetworkPolicy
 import com.dualroute.app.model.AppRoutingRule
-import com.dualroute.app.model.OutboundRef
 import com.dualroute.app.model.OutboundType
 import com.dualroute.app.model.ProxyGroupConfig
 import com.dualroute.app.model.ProxyNodeConfig
@@ -67,7 +78,14 @@ internal fun fallbackHint(minutes: Int, backup: String): String =
     "代理持续不可用 $minutes 分钟后，尝试使用$backup。" +
         if (backup == "移动数据") "可能产生漫游流量。" else ""
 
-private enum class RuleField { POLICY, WIFI, CELLULAR, FALLBACK }
+internal fun RoutingPolicyPatch.visibleBatchPatch(): RoutingPolicyPatch? {
+    val chosen = policy ?: return null
+    val wifi = if (chosen.usesWifiOutbound) wifiOutbound ?: return null else null
+    val cell = if (chosen.usesCellularOutbound) cellularOutbound ?: return null else null
+    val projected = applyTo(AppRoutingRule())
+    val fallback = if (projected.hasPreferredProxyBinding) fallbackOnProxyFailure ?: return null else null
+    return RoutingPolicyPatch(chosen, wifi, cell, fallback)
+}
 
 internal fun List<AppRoutingRule>.commonRuleValues() = RoutingPolicyPatch(
     policy = map { it.policy }.distinct().singleOrNull(),
@@ -94,51 +112,22 @@ internal fun RoutingRuleEditor(
     onDismiss: () -> Unit,
     onConfirm: suspend (RoutingPolicyPatch, String?) -> Unit,
     batch: Boolean = false,
-    batchRules: List<AppRoutingRule> = emptyList(),
     initialName: String? = null,
 ) {
     var draft by remember { mutableStateOf(initial) }
     var name by remember { mutableStateOf(initialName) }
-    var full by remember { mutableStateOf(!batch) }
-    var fields by remember { mutableStateOf(emptySet<RuleField>()) }
+    val pending = remember { androidx.compose.runtime.mutableStateMapOf<EditorNetwork, String>() }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val known = remember(nodes, groups) { (nodes.map { it.id } + groups.map { it.refId }).toSet() }
-    fun includes(field: RuleField) = full || field in fields
-    fun enable(field: RuleField, checked: Boolean) {
-        fields = if (checked) fields + field else fields - field
-    }
-    val baseRules = if (batch) batchRules else listOf(AppRoutingRule())
-    val chosenPolicy = draft.policy.takeIf { includes(RuleField.POLICY) }
-    val selectedPolicies = baseRules.map { chosenPolicy ?: it.policy }
-    val networks = selectedPolicies.editorNetworks()
-    val showWifi = EditorNetwork.WIFI in networks
-    val showCellular = EditorNetwork.CELLULAR in networks
-    val ordered = networks.size == 2 && selectedPolicies.distinct().size == 1
-    val editWifi = showWifi && includes(RuleField.WIFI)
-    val editCellular = showCellular && includes(RuleField.CELLULAR)
-    val activePatch = RoutingPolicyPatch(
-        policy = chosenPolicy,
-        wifiOutbound = draft.wifiOutbound.takeIf { editWifi },
-        cellularOutbound = draft.cellularOutbound.takeIf { editCellular },
-    )
-    val projected = baseRules.map { activePatch.applyTo(it) }
-    val showFallback = projected.isNotEmpty() && projected.all { it.hasPreferredProxyBinding } &&
-        (!editWifi || draft.wifiOutbound != null || projected.none { it.policy == AppNetworkPolicy.WIFI_FIRST }) &&
-        (!editCellular || draft.cellularOutbound != null || projected.none { it.policy == AppNetworkPolicy.CELLULAR_FIRST })
-    val editFallback = showFallback && includes(RuleField.FALLBACK)
-    val patch = if (batch) {
-        activePatch.copy(fallbackOnProxyFailure = draft.fallbackOnProxyFailure.takeIf { editFallback })
-    } else {
-        draft
-    }
-    val ready = !patch.isEmpty && (batch || patch.asCompleteRule() != null) &&
-        (!includes(RuleField.POLICY) || chosenPolicy != null) &&
-        (!editWifi || draft.wifiOutbound != null) &&
-        (!editCellular || draft.cellularOutbound != null) &&
-        (!editFallback || draft.fallbackOnProxyFailure != null) &&
-        (name == null || name!!.trim().length in 1..60)
+    val networks = listOfNotNull(draft.policy).editorNetworks()
+    val ordered = networks.size == 2
+    val projected = draft.applyTo(AppRoutingRule())
+    val showFallback = projected.hasPreferredProxyBinding && networks.first() !in pending
+    val patch = if (batch) draft.visibleBatchPatch() else draft
+    val ready = patch != null && networks.none { it in pending } &&
+        (batch || draft.asCompleteRule() != null) && (name == null || name!!.trim().length in 1..60)
 
     ModalBottomSheet(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -159,87 +148,114 @@ internal fun RoutingRuleEditor(
                     enabled = !saving, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (batch) {
-                ListItem(
-                    headlineContent = { Text("完整覆盖") },
-                    supportingContent = {
-                        Text(if (full) "统一基础策略及可用选项。隐藏的配置保留各应用原值。"
-                        else "仅修改已勾选的项目。出站及回退设置须适用于所有已选应用。")
-                    },
-                    trailingContent = { Switch(checked = full, onCheckedChange = null) },
-                    modifier = Modifier.toggleable(full, enabled = !saving, role = Role.Switch, onValueChange = { full = it }),
-                )
-            }
-            RuleSection("基础网络策略", full, includes(RuleField.POLICY), !saving, { enable(RuleField.POLICY, it) }) {
-                Column(Modifier.selectableGroup()) {
-                    AppNetworkPolicy.entries.forEach { policy ->
-                        val visual = policyVisualFor(policy, MaterialTheme.colorScheme)
-                        val selected = draft.policy == policy
-                        ListItem(
-                            headlineContent = { Text(policy.labelZh) },
-                            supportingContent = { Text(policy.descriptionZh) },
-                            leadingContent = { Icon(visual.icon, null, tint = visual.contentColor) },
-                            trailingContent = { RadioButton(selected, onClick = null) },
-                            modifier = Modifier.selectable(selected, enabled = !saving, role = Role.RadioButton) {
-                                draft = draft.copy(policy = policy)
-                            },
-                        )
+            RuleSection("基础网络策略") {
+                val policies = AppNetworkPolicy.entries
+                val heights = remember { androidx.compose.runtime.mutableStateMapOf<Int, Int>() }
+                val selectedIndex = draft.policy?.ordinal
+                val colors = MaterialTheme.colorScheme
+                // Measure each row independently so the outline follows wrapped text and font scaling.
+                val outline = if (selectedIndex == null) Modifier else {
+                    val x by animateFloatAsState((selectedIndex % 2).toFloat(), tween(240), label = "policy column")
+                    val y by animateFloatAsState((selectedIndex / 2).toFloat(), tween(240), label = "policy row")
+                    Modifier.drawWithContent {
+                        drawContent()
+                        val gap = 6.dp.toPx()
+                        val width = (size.width - gap) / 2
+                        val row = y.toInt().coerceIn(0, 2)
+                        val fraction = y - row
+                        val height = heights[row]?.toFloat() ?: return@drawWithContent
+                        val next = heights[row + 1]?.toFloat() ?: height
+                        val top = (0 until row).sumOf { heights[it] ?: 0 } + row * gap + fraction * (height + gap)
+                        val left = (width + gap) * (if (layoutDirection == LayoutDirection.Rtl) 1f - x else x)
+                        val stroke = 1.5.dp.toPx()
+                        drawRoundRect(colors.primary, Offset(left + stroke / 2, top + stroke / 2),
+                            Size(width - stroke, height + fraction * (next - height) - stroke),
+                            CornerRadius(16.dp.toPx()), style = Stroke(stroke))
                     }
                 }
-            }
-
-            if (networks.size == 2 && !ordered) {
-                Text("所选应用的主备顺序不同。各应用按自己的基础策略选择主网络。", style = MaterialTheme.typography.bodySmall)
-            }
-            networks.forEachIndexed { index, network ->
-                androidx.compose.runtime.key(network) {
-                    val wifi = network == EditorNetwork.WIFI
-                    val field = if (wifi) RuleField.WIFI else RuleField.CELLULAR
-                    val heading = "${network.label} 出站"
-                    RuleSection(heading, full, includes(field), !saving, { enable(field, it) },
-                        roleLabel = if (!ordered) null else if (index == 0) "优先" else "备用",
-                    ) {
-                        RuleOutbound(heading, if (wifi) draft.wifiOutbound else draft.cellularOutbound, nodes, groups) {
-                            draft = if (wifi) draft.copy(wifiOutbound = it) else draft.copy(cellularOutbound = it)
+                Column(Modifier.selectableGroup().then(outline), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    policies.chunked(2).forEachIndexed { row, pair ->
+                        Row(Modifier.height(IntrinsicSize.Min).onSizeChanged { heights[row] = it.height },
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            pair.forEach { policy ->
+                                val active = draft.policy == policy
+                                val shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
+                                val visual = policyVisualFor(policy, colors)
+                                val ink by animateColorAsState(if (active) colors.primary else colors.onSurfaceVariant,
+                                    tween(160), label = "policy ink")
+                                val fill by animateColorAsState(if (active) colors.primaryContainer else colors.surfaceContainer,
+                                    tween(205), label = "policy fill")
+                                Row(Modifier.weight(1f).fillMaxHeight().clip(shape).background(fill)
+                                    .selectable(active, !saving, Role.RadioButton) { draft = draft.copy(policy = policy) }
+                                    .heightIn(min = 48.dp).padding(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(visual.icon, null, Modifier.size(18.dp), tint = ink)
+                                    Text(policy.labelZh, style = MaterialTheme.typography.labelLarge, color = ink)
+                                }
+                            }
                         }
                     }
                 }
             }
-            if (showFallback) RuleSection("主网络可用，但代理故障时", full, editFallback, !saving, { enable(RuleField.FALLBACK, it) }) {
-                val primary = if (ordered) networks.first().shortName else "主网络"
-                val backup = if (ordered) networks.last().shortName else "备用网络"
-                val waitHint = if (backup == "移动数据") "暂停联网，避免因代理故障消耗移动数据。"
-                    else "暂停联网，等待代理恢复，不因代理故障切换至$backup。"
-                Column(Modifier.selectableGroup()) {
-                    listOf(true to "允许切换至$backup", false to "等待代理恢复").forEach { (value, label) ->
-                        val selected = draft.fallbackOnProxyFailure == value
-                        ListItem(
-                            headlineContent = { Text(label) },
-                            supportingContent = { Text(if (value) fallbackHint(probeMinutes, backup) else waitHint) },
-                            leadingContent = { RadioButton(selected, onClick = null) },
-                            modifier = Modifier.selectable(selected, enabled = !saving, role = Role.RadioButton) {
-                                draft = draft.copy(fallbackOnProxyFailure = value)
-                            },
-                        )
+            Column(Modifier.fillMaxWidth().animateContentSize(tween(210)),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(draft.policy?.descriptionZh ?: "请选择统一使用的网络策略",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                networks.forEachIndexed { index, network ->
+                    androidx.compose.runtime.key(network) {
+                        val wifi = network == EditorNetwork.WIFI
+                        val heading = "${network.label} 出站"
+                        // Keep each picker bound to its physical network during a priority swap.
+                        val target = if (ordered) index.toFloat() else 0f
+                        val position by animateFloatAsState(target, tween(210), label = "network priority")
+                        Column(Modifier.fillMaxWidth().graphicsLayer {
+                            val delta = position - target
+                            translationY = delta * 32.dp.toPx()
+                            alpha = 1f - kotlin.math.abs(delta) * 0.45f
+                        }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RuleSection(heading,
+                                roleLabel = if (!ordered) null else if (index == 0) "优先" else "备用",
+                            ) {
+                                NodePickerInline(heading, nodes, groups, if (wifi) draft.wifiOutbound else draft.cellularOutbound,
+                                    pending[network], { pending[network] = it }) {
+                                    pending.remove(network)
+                                    draft = if (wifi) draft.copy(wifiOutbound = it) else draft.copy(cellularOutbound = it)
+                                }
+                            }
+                        }
                     }
                 }
-                Text("无论选择哪一项，${primary}本身不可用时，都会尝试使用$backup。", style = MaterialTheme.typography.bodySmall)
+                if (showFallback) RuleSection("主网络可用，但代理故障时") {
+                    val primary = if (ordered) networks.first().shortName else "主网络"
+                    val backup = if (ordered) networks.last().shortName else "备用网络"
+                    val waitHint = if (backup == "移动数据") "暂停联网，避免因代理故障消耗移动数据。"
+                        else "暂停联网，等待代理恢复，不因代理故障切换至$backup。"
+                    SlidingChoices(listOf("切换至$backup", "等待代理恢复"),
+                        listOf(true, false).indexOf(draft.fallbackOnProxyFailure), enabled = { !saving }) {
+                        draft = draft.copy(fallbackOnProxyFailure = it == 0)
+                    }
+                    Text(when (draft.fallbackOnProxyFailure) {
+                        true -> fallbackHint(probeMinutes, backup)
+                        false -> waitHint
+                        null -> "请选择代理故障时的处理方式"
+                    }, style = MaterialTheme.typography.bodySmall)
+                    Text("无论选择哪一项，${primary}本身不可用时，都会尝试使用$backup。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (ordered && networks.none { it in pending } &&
+                    (if (networks.first() == EditorNetwork.WIFI) draft.wifiOutbound else draft.cellularOutbound)?.type == OutboundType.DIRECT &&
+                    (if (networks.last() == EditorNetwork.WIFI) draft.wifiOutbound else draft.cellularOutbound)?.type == OutboundType.PROXY) {
+                    Text("主网络断开时尝试备用网络的代理。备用代理全部不可用时阻断联网。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (draft.policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
+                    Text("系统默认会暂停接管。已保存的出站和回退设置可供后续切回时使用。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (RoutingPolicyPatch(
+                        wifiOutbound = draft.wifiOutbound.takeIf { EditorNetwork.WIFI in networks },
+                        cellularOutbound = draft.cellularOutbound.takeIf { EditorNetwork.CELLULAR in networks },
+                    ).hasUnavailableReference(known)
+                ) InvalidProxyBindingNote()
             }
-            if (ordered && !showFallback && projected.all {
-                    val primary = if (networks.first() == EditorNetwork.WIFI) it.wifiOutbound else it.cellularOutbound
-                    val backup = if (networks.last() == EditorNetwork.WIFI) it.wifiOutbound else it.cellularOutbound
-                    primary.type == OutboundType.DIRECT && backup.type == OutboundType.PROXY
-                } && (!editWifi || draft.wifiOutbound != null) && (!editCellular || draft.cellularOutbound != null)) {
-                Text("主网络断开时尝试备用网络的代理。备用代理全部不可用时阻断联网。", style = MaterialTheme.typography.bodySmall)
-            }
-            if (patch.policy == AppNetworkPolicy.SYSTEM_DEFAULT) {
-                Text("系统默认会暂停接管。已保存的出站和回退设置可供后续切回时使用。", style = MaterialTheme.typography.bodySmall)
-            }
-            if (RoutingPolicyPatch(
-                    wifiOutbound = draft.wifiOutbound.takeIf { editWifi },
-                    cellularOutbound = draft.cellularOutbound.takeIf { editCellular },
-                ).hasUnavailableReference(known)
-            ) InvalidProxyBindingNote()
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {
@@ -248,7 +264,7 @@ internal fun RoutingRuleEditor(
                     error = null
                     scope.launch {
                         try {
-                            onConfirm(patch, submittedName)
+                            onConfirm(checkNotNull(patch), submittedName)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -270,10 +286,6 @@ internal fun RoutingRuleEditor(
 @Composable
 private fun RuleSection(
     label: String,
-    full: Boolean,
-    included: Boolean,
-    enabled: Boolean,
-    onToggle: (Boolean) -> Unit,
     roleLabel: String? = null,
     content: @Composable () -> Unit,
 ) {
@@ -291,35 +303,8 @@ private fun RuleSection(
             }
         }
     }
-    if (full) {
-        heading()
-    } else {
-        ListItem(
-            headlineContent = heading,
-            leadingContent = { Checkbox(included, onCheckedChange = null) },
-            modifier = Modifier.toggleable(included, enabled = enabled, role = Role.Checkbox, onValueChange = onToggle),
-        )
-    }
-    if (included) content()
-}
-
-@Composable
-private fun RuleOutbound(
-    label: String,
-    slot: OutboundRef?,
-    nodes: List<ProxyNodeConfig>,
-    groups: List<ProxyGroupConfig>,
-    onChange: (OutboundRef) -> Unit,
-) {
-    if (slot == null) {
-        Text("所选应用的出站配置不同，请选择新的出站。", style = MaterialTheme.typography.bodySmall)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { onChange(OutboundRef()) }) { Text("设为直连") }
-            TextButton(onClick = { onChange(OutboundRef(type = OutboundType.PROXY)) }) { Text("配置代理") }
-        }
-    } else {
-        NodePickerInline(label, nodes, groups, slot, onChange)
-    }
+    heading()
+    content()
 }
 
 @Composable

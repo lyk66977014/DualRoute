@@ -1,22 +1,18 @@
 package com.dualroute.app.ui
 
 import com.dualroute.app.model.acceptsSecurity
+import androidx.compose.animation.animateContentSize
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextAlign
 import com.dualroute.app.model.PROXY_GROUP_REF_PREFIX
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,14 +29,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Hub
@@ -104,8 +101,6 @@ import com.dualroute.app.model.ProxyHealthUi
 import com.dualroute.app.model.ProxyNodeConfig
 import com.dualroute.app.model.ProxyProtocol
 import com.dualroute.app.model.SubscriptionConfig
-import com.dualroute.app.model.URL_TEST_INTERVAL_OPTIONS
-import com.dualroute.app.model.URL_TEST_URL_PRESETS
 import com.dualroute.app.model.compileAliasRegex
 import com.dualroute.app.model.resolveGroupNodeIds
 import com.dualroute.app.vpn.DualRouteVpnService
@@ -133,10 +128,11 @@ private fun formatBytesShort(bytes: Long): String {
 }
 
 @Composable
-fun NodesScreen(
+internal fun NodesScreen(
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig>,
     subscriptions: List<SubscriptionConfig>,
+    usage: CatalogUsage,
     refreshingSubId: String?,
     onSaveNode: (ProxyNodeConfig) -> Unit,
     onDeleteNode: (String) -> Unit,
@@ -419,18 +415,9 @@ fun NodesScreen(
                                 )
                             }
                         }
-                        Box {
-                            var menu by remember(grp.id) { mutableStateOf(false) }
-                            IconButton(onClick = { menu = true }) {
-                                Icon(Icons.Rounded.MoreVert, contentDescription = "策略组操作")
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("编辑策略组") },
-                                    onClick = { menu = false; editingGroup = grp; showGroupEditor = true })
-                                DropdownMenuItem(text = { Text("删除策略组", color = MaterialTheme.colorScheme.error) },
-                                    onClick = { menu = false; onDeleteGroup(grp.id) })
-                            }
-                        }
+                        CatalogMenu(CatalogKind.GROUP, grp.id, grp.name, usage,
+                            edit = { editingGroup = grp; showGroupEditor = true },
+                            delete = { onDeleteGroup(grp.id) })
                     }
                 }
             }
@@ -489,6 +476,7 @@ fun NodesScreen(
                             }
                         }
                         FilterChip(
+                            shape = RoundedCornerShape(50),
                             selected = sortByLatency,
                             onClick = { sortByLatency = !sortByLatency },
                             leadingIcon = {
@@ -498,6 +486,7 @@ fun NodesScreen(
                         )
                         if (nodeSections.size > 1) {
                             FilterChip(
+                                shape = RoundedCornerShape(50),
                                 selected = anyExpanded,
                                 onClick = {
                                     val target = !anyExpanded
@@ -571,6 +560,7 @@ fun NodesScreen(
                     h?.status == "HEALTHY"
                 }
                 item(key = "sec_hdr_${section.key}") {
+                    val angle by animateFloatAsState(if (isExpanded) 180f else 0f, tween(205), label = "fold")
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(
@@ -580,7 +570,7 @@ fun NodesScreen(
                                 MaterialTheme.colorScheme.surfaceContainer
                             },
                         ),
-                        modifier = Modifier
+                        modifier = Modifier.animateItem(placementSpec = tween(205))
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(18.dp))
                             .clickable { expandedSections[section.key] = !isExpanded },
@@ -647,7 +637,8 @@ fun NodesScreen(
                                     )
                                 }
                                 Icon(
-                                    imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    imageVector = Icons.Rounded.ExpandMore,
+                                    modifier = Modifier.graphicsLayer { rotationZ = angle },
                                     contentDescription = if (isExpanded) "收起" else "展开",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -663,7 +654,7 @@ fun NodesScreen(
                         Card(
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier
+                            modifier = Modifier.animateItem(placementSpec = tween(205))
                                 .fillMaxWidth()
                                 .padding(start = 6.dp),
                         ) {
@@ -688,7 +679,7 @@ fun NodesScreen(
                                         node.name,
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false),
                                     )
@@ -714,7 +705,7 @@ fun NodesScreen(
                                         if (node.protocol != ProxyProtocol.HTTP && node.udpEnabled) {
                                             append(" · UDP+TCP")
                                         } else {
-                                            append(" · 仅TCP")
+                                            append(" · 仅 TCP")
                                         }
                                     }
                                     if (node.subscriptionName.isNotBlank()) {
@@ -740,24 +731,9 @@ fun NodesScreen(
                                     Icon(Icons.Rounded.Refresh, contentDescription = "测试此节点", modifier = Modifier.size(20.dp))
                                 }
                             }
-                            IconButton(
-                                onClick = {
-                                    editingNode = node
-                                    showEditor = true
-                                },
-                            ) {
-                                Icon(Icons.Rounded.Edit, contentDescription = "编辑", modifier = Modifier.size(20.dp))
-                            }
-                            IconButton(
-                                onClick = { onDeleteNode(node.id) },
-                            ) {
-                                Icon(
-                                    Icons.Rounded.DeleteOutline,
-                                    contentDescription = "删除",
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
+                            CatalogMenu(CatalogKind.NODE, node.id, node.name, usage,
+                                edit = { editingNode = node; showEditor = true },
+                                delete = { onDeleteNode(node.id) })
                         }
                         if (wifiH != null || cellH != null) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -837,6 +813,7 @@ fun NodesScreen(
 
     if (showSubsDialog) {
         SubscriptionManagerDialog(
+            usage = usage,
             subscriptions = subscriptions,
             refreshingSubId = refreshingSubId,
             onDismiss = { showSubsDialog = false },
@@ -864,6 +841,7 @@ private fun PasteLinksImportDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = text,
                     onValueChange = { text = it },
                     placeholder = { Text("vless://... 或 hy2://... 或 ss://...") },
@@ -899,6 +877,7 @@ private val SUBSCRIPTION_UA_PRESETS: List<Pair<String, String>> = listOf(
 @Composable
 private fun SubscriptionManagerDialog(
     subscriptions: List<SubscriptionConfig>,
+    usage: CatalogUsage,
     refreshingSubId: String?,
     onDismiss: () -> Unit,
     onSaveSubscription: (SubscriptionConfig) -> Unit,
@@ -965,6 +944,7 @@ private fun SubscriptionManagerDialog(
                     }
                 }
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = subName,
                     onValueChange = { subName = it },
                     label = { Text("订阅名称") },
@@ -973,6 +953,7 @@ private fun SubscriptionManagerDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = subUrl,
                     onValueChange = { subUrl = it },
                     label = { Text("订阅链接 (https://...)") },
@@ -988,6 +969,7 @@ private fun SubscriptionManagerDialog(
                     onExpandedChange = { uaExpanded = it },
                 ) {
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = uaSummaryText,
                         onValueChange = {},
                         readOnly = true,
@@ -999,11 +981,12 @@ private fun SubscriptionManagerDialog(
                             .fillMaxWidth(),
                     )
                     ExposedDropdownMenu(
+                        shape = menuShape, shadowElevation = 3.dp,
                         expanded = uaExpanded,
                         onDismissRequest = { uaExpanded = false },
                     ) {
                         SUBSCRIPTION_UA_PRESETS.forEach { (label, uaVal) ->
-                            DropdownMenuItem(
+                            DropdownMenuItem(modifier = Modifier.menuChoice(!customUaMode && uaVal == subUa),
                                 text = {
                                     Column {
                                         Text(label)
@@ -1032,6 +1015,7 @@ private fun SubscriptionManagerDialog(
                 }
                 if (customUaMode) {
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = subUa,
                         onValueChange = { subUa = it },
                         label = { Text("自定义 User-Agent") },
@@ -1149,9 +1133,9 @@ private fun SubscriptionManagerDialog(
                                 ) {
                                     Text(if (isRefreshing) "更新中..." else "更新")
                                 }
-                                IconButton(
+                                CatalogMenu(CatalogKind.SUB, sub.id, sub.name, usage,
                                     enabled = !isRefreshing,
-                                    onClick = {
+                                    edit = {
                                         editingSub = sub
                                         subName = sub.name
                                         subUrl = sub.url
@@ -1159,29 +1143,10 @@ private fun SubscriptionManagerDialog(
                                         customUaMode = sub.userAgent.isNotBlank() &&
                                             SUBSCRIPTION_UA_PRESETS.none { it.second == sub.userAgent }
                                     },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Edit,
-                                        contentDescription = "编辑订阅",
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                }
-                                IconButton(
-                                    enabled = !isRefreshing,
-                                    onClick = {
+                                    delete = {
                                         if (editingSub?.id == sub.id) resetForm()
                                         onDeleteSubscription(sub.id)
-                                    },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.DeleteOutline,
-                                        contentDescription = "删除订阅",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                }
+                                    })
                             }
                         }
                     }
@@ -1194,6 +1159,7 @@ private fun SubscriptionManagerDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ProxyNodeEditorDialog(
     initial: ProxyNodeConfig?,
@@ -1264,60 +1230,66 @@ private fun ProxyNodeEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                ) {
-                    ProxyProtocol.entries.forEach { p ->
-                        FilterChip(
-                            selected = protocol == p,
-                            onClick = {
-                                if (protocol != p) {
+                var protocolOpen by remember { mutableStateOf(false) }
+                ExposedDropdownMenuBox(protocolOpen, { protocolOpen = it }) {
+                    OutlinedTextField(protocol.labelZh, {}, readOnly = true, singleLine = true, shape = RoundedCornerShape(14.dp),
+                        label = { Text("代理协议") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(protocolOpen) },
+                        modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth())
+                    ExposedDropdownMenu(
+                        shape = menuShape, shadowElevation = 3.dp,
+                        expanded = protocolOpen, onDismissRequest = { protocolOpen = false },
+                    ) {
+                        ProxyProtocol.entries.forEach { p ->
+                            DropdownMenuItem(text = { Text(p.labelZh) },
+                                modifier = Modifier.menuChoice(protocol == p),
+                                onClick = {
+                                    protocolOpen = false
+                                    if (protocol == p) return@DropdownMenuItem
                                     security = when (p) {
                                         ProxyProtocol.VLESS -> "reality"
                                         ProxyProtocol.TROJAN, ProxyProtocol.HTTP, ProxyProtocol.HYSTERIA2 -> "tls"
                                         else -> "none"
                                     }
-                                }
-                                protocol = p
-                                udpEnabled = p.supportsUdpDefault
-                                when (p) {
-                                    ProxyProtocol.VLESS -> {
-                                        if (security == "none") security = "reality"
-                                        if (encryption.isBlank() || encryption == "auto") encryption = "none"
-                                        if (portStr == "10808") portStr = "443"
-                                    }
-                                    ProxyProtocol.HYSTERIA2 -> {
-                                        security = "tls"
-                                        network = "hysteria"
-                                        if (portStr == "10808") portStr = "443"
-                                    }
-                                    ProxyProtocol.SHADOWSOCKS -> {
-                                        security = "none"
-                                        if (encryption.isBlank() || encryption == "none" || encryption == "auto") {
-                                            encryption = "aes-256-gcm"
+                                    protocol = p
+                                    udpEnabled = p.supportsUdpDefault
+                                    when (p) {
+                                        ProxyProtocol.VLESS -> {
+                                            if (security == "none") security = "reality"
+                                            if (encryption.isBlank() || encryption == "auto") encryption = "none"
+                                            if (portStr == "10808") portStr = "443"
+                                        }
+                                        ProxyProtocol.HYSTERIA2 -> {
+                                            security = "tls"
+                                            network = "hysteria"
+                                            if (portStr == "10808") portStr = "443"
+                                        }
+                                        ProxyProtocol.SHADOWSOCKS -> {
+                                            security = "none"
+                                            if (encryption.isBlank() || encryption == "none" || encryption == "auto") {
+                                                encryption = "aes-256-gcm"
+                                            }
+                                        }
+                                        ProxyProtocol.TROJAN -> {
+                                            security = "tls"
+                                            if (portStr == "10808") portStr = "443"
+                                        }
+                                        ProxyProtocol.VMESS -> {
+                                            if (encryption.isBlank() || encryption == "none") encryption = "auto"
+                                        }
+                                        ProxyProtocol.SOCKS5 -> {
+                                            if (portStr == "443") portStr = "10808"
+                                        }
+                                        ProxyProtocol.HTTP -> {
+                                            udpEnabled = false
                                         }
                                     }
-                                    ProxyProtocol.TROJAN -> {
-                                        security = "tls"
-                                        if (portStr == "10808") portStr = "443"
-                                    }
-                                    ProxyProtocol.VMESS -> {
-                                        if (encryption.isBlank() || encryption == "none") encryption = "auto"
-                                    }
-                                    ProxyProtocol.SOCKS5 -> {
-                                        if (portStr == "443") portStr = "10808"
-                                    }
-                                    ProxyProtocol.HTTP -> {
-                                        udpEnabled = false
-                                    }
-                                }
-                            },
-                            label = { Text(p.labelZh) },
-                        )
+                                })
+                        }
                     }
                 }
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("节点备注名") },
@@ -1327,6 +1299,7 @@ private fun ProxyNodeEditorDialog(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = host,
                         onValueChange = { host = it },
                         label = { Text("服务器地址") },
@@ -1335,6 +1308,7 @@ private fun ProxyNodeEditorDialog(
                         modifier = Modifier.weight(1.7f),
                     )
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = portStr,
                         onValueChange = { portStr = it.filter { ch -> ch.isDigit() } },
                         label = { Text("端口") },
@@ -1348,6 +1322,7 @@ private fun ProxyNodeEditorDialog(
                 when (protocol) {
                     ProxyProtocol.VLESS -> {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = uuid,
                             onValueChange = { uuid = it },
                             label = { Text("UUID") },
@@ -1356,6 +1331,7 @@ private fun ProxyNodeEditorDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = flow,
                                 onValueChange = { flow = it },
                                 label = { Text("Flow (可选)") },
@@ -1364,6 +1340,7 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1.3f),
                             )
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = network,
                                 onValueChange = { network = it },
                                 label = { Text("传输") },
@@ -1372,21 +1349,16 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("reality", "tls", "none").forEach { s ->
-                                FilterChip(
-                                    selected = security.equals(s, ignoreCase = true),
-                                    onClick = {
-                                        security = s
-                                        if (s == "reality" && fingerprint.isBlank()) fingerprint = "chrome"
-                                    },
-                                    label = { Text(s.uppercase()) },
-                                )
-                            }
+                        val securityOptions = listOf("reality", "tls", "none")
+                        SlidingChoices(securityOptions.map { it.uppercase() },
+                            securityOptions.indexOf(security.lowercase())) { index ->
+                            security = securityOptions[index]
+                            if (security == "reality" && fingerprint.isBlank()) fingerprint = "chrome"
                         }
                         if (security.equals("reality", ignoreCase = true) || security.equals("tls", ignoreCase = true)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedTextField(
+                                    shape = RoundedCornerShape(14.dp),
                                     value = sni,
                                     onValueChange = { sni = it },
                                     label = { Text("SNI") },
@@ -1394,6 +1366,7 @@ private fun ProxyNodeEditorDialog(
                                     modifier = Modifier.weight(1.4f),
                                 )
                                 OutlinedTextField(
+                                    shape = RoundedCornerShape(14.dp),
                                     value = fingerprint,
                                     onValueChange = { fingerprint = it },
                                     label = { Text("指纹 fp") },
@@ -1405,6 +1378,7 @@ private fun ProxyNodeEditorDialog(
                         }
                         if (security.equals("reality", ignoreCase = true)) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = publicKey,
                                 onValueChange = { publicKey = it },
                                 label = { Text("REALITY PublicKey (pbk)") },
@@ -1413,6 +1387,7 @@ private fun ProxyNodeEditorDialog(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OutlinedTextField(
+                                    shape = RoundedCornerShape(14.dp),
                                     value = shortId,
                                     onValueChange = { shortId = it },
                                     label = { Text("ShortId (sid)") },
@@ -1420,6 +1395,7 @@ private fun ProxyNodeEditorDialog(
                                     modifier = Modifier.weight(1f),
                                 )
                                 OutlinedTextField(
+                                    shape = RoundedCornerShape(14.dp),
                                     value = spiderX,
                                     onValueChange = { spiderX = it },
                                     label = { Text("SpiderX") },
@@ -1433,6 +1409,7 @@ private fun ProxyNodeEditorDialog(
 
                     ProxyProtocol.HYSTERIA2 -> {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = password,
                             onValueChange = { password = it },
                             label = { Text("认证密码 (auth)") },
@@ -1450,6 +1427,7 @@ private fun ProxyNodeEditorDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = sni,
                                 onValueChange = { sni = it },
                                 label = { Text("SNI (可选)") },
@@ -1457,6 +1435,7 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1.3f),
                             )
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = hy2Ports,
                                 onValueChange = { hy2Ports = it },
                                 label = { Text("端口跳跃（暂不生效）") },
@@ -1472,6 +1451,7 @@ private fun ProxyNodeEditorDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = hy2Obfs,
                                 onValueChange = { hy2Obfs = it },
                                 label = { Text("混淆 (可选)") },
@@ -1480,6 +1460,7 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = hy2ObfsPassword,
                                 onValueChange = { hy2ObfsPassword = it },
                                 label = { Text("混淆密码") },
@@ -1488,6 +1469,7 @@ private fun ProxyNodeEditorDialog(
                             )
                         }
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = pinSha256,
                             onValueChange = { pinSha256 = it },
                             label = { Text("证书固定 SHA256 (可选)") },
@@ -1506,6 +1488,7 @@ private fun ProxyNodeEditorDialog(
 
                     ProxyProtocol.SHADOWSOCKS -> {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = encryption,
                             onValueChange = { encryption = it },
                             label = { Text("加密方式 (AEAD / SS2022)") },
@@ -1514,6 +1497,7 @@ private fun ProxyNodeEditorDialog(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = password,
                             onValueChange = { password = it },
                             label = { Text("密码 / SS2022 密钥") },
@@ -1533,6 +1517,7 @@ private fun ProxyNodeEditorDialog(
 
                     ProxyProtocol.TROJAN -> {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = password,
                             onValueChange = { password = it },
                             label = { Text("Trojan 密码") },
@@ -1550,6 +1535,7 @@ private fun ProxyNodeEditorDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = sni,
                                 onValueChange = { sni = it },
                                 label = { Text("SNI") },
@@ -1557,6 +1543,7 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1.3f),
                             )
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = network,
                                 onValueChange = { network = it },
                                 label = { Text("传输") },
@@ -1577,6 +1564,7 @@ private fun ProxyNodeEditorDialog(
 
                     ProxyProtocol.VMESS -> {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = uuid,
                             onValueChange = { uuid = it },
                             label = { Text("UUID") },
@@ -1585,6 +1573,7 @@ private fun ProxyNodeEditorDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = encryption,
                                 onValueChange = { encryption = it },
                                 label = { Text("加密") },
@@ -1593,6 +1582,7 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = network,
                                 onValueChange = { network = it },
                                 label = { Text("传输") },
@@ -1601,17 +1591,15 @@ private fun ProxyNodeEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("none", "tls").forEach { s ->
-                                FilterChip(
-                                    selected = security.equals(s, ignoreCase = true),
-                                    onClick = { security = s },
-                                    label = { Text(s.uppercase()) },
-                                )
-                            }
+                        val securityOptions = listOf("none", "tls")
+                        SlidingChoices(securityOptions.map { it.uppercase() },
+                            securityOptions.indexOf(security.lowercase())) { index ->
+                            security = securityOptions[index]
+                            if (security == "reality" && fingerprint.isBlank()) fingerprint = "chrome"
                         }
                         if (security.equals("tls", ignoreCase = true)) {
                             OutlinedTextField(
+                                shape = RoundedCornerShape(14.dp),
                                 value = sni,
                                 onValueChange = { sni = it },
                                 label = { Text("SNI") },
@@ -1640,6 +1628,7 @@ private fun ProxyNodeEditorDialog(
                             else Text("未启用 TLS，代理认证信息可能以明文传输。", color = MaterialTheme.colorScheme.error)
                         }
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = username,
                             onValueChange = { username = it },
                             label = { Text("用户名（可选）") },
@@ -1647,6 +1636,7 @@ private fun ProxyNodeEditorDialog(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = password,
                             onValueChange = { password = it },
                             label = { Text("密码（可选）") },
@@ -1670,6 +1660,7 @@ private fun ProxyNodeEditorDialog(
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = transportHost,
                             onValueChange = { transportHost = it },
                             label = { Text("Host / Authority") },
@@ -1677,6 +1668,7 @@ private fun ProxyNodeEditorDialog(
                             modifier = Modifier.weight(1f),
                         )
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = transportPath,
                             onValueChange = { transportPath = it },
                             label = { Text("Path / ServiceName") },
@@ -1686,6 +1678,7 @@ private fun ProxyNodeEditorDialog(
                     }
                     if (network.equals("xhttp", ignoreCase = true) || network.equals("splithttp", ignoreCase = true)) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = transportMode,
                             onValueChange = { transportMode = it },
                             label = { Text("XHTTP 模式 (可选)") },
@@ -1847,6 +1840,7 @@ private fun ProxyGroupEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("策略组名称") },
@@ -1861,6 +1855,7 @@ private fun ProxyGroupEditorDialog(
                     onExpandedChange = { modeExpanded = it },
                 ) {
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = mode.labelZh,
                         onValueChange = {},
                         readOnly = true,
@@ -1872,15 +1867,16 @@ private fun ProxyGroupEditorDialog(
                             .fillMaxWidth(),
                     )
                     ExposedDropdownMenu(
+                        shape = menuShape, shadowElevation = 3.dp,
                         expanded = modeExpanded,
                         onDismissRequest = { modeExpanded = false },
                     ) {
                         ProxyGroupMode.entries.forEach { m ->
-                            DropdownMenuItem(
+                            DropdownMenuItem(modifier = Modifier.menuChoice(m == mode),
                                 text = {
                                     Column {
                                         Text(m.labelZh, fontWeight = if (m == mode) FontWeight.SemiBold else FontWeight.Normal)
-                                        Text(m.descZh, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(m.descZh, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 },
                                 onClick = {
@@ -1900,6 +1896,7 @@ private fun ProxyGroupEditorDialog(
                         onExpandedChange = { sourceExpanded = it },
                     ) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = if (useManualNodes) "手动勾选节点" else "按订阅 + 正则筛选",
                             onValueChange = {},
                             readOnly = true,
@@ -1911,18 +1908,19 @@ private fun ProxyGroupEditorDialog(
                                 .fillMaxWidth(),
                         )
                         ExposedDropdownMenu(
+                            shape = menuShape, shadowElevation = 3.dp,
                             expanded = sourceExpanded,
                             onDismissRequest = { sourceExpanded = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text("按订阅 + 正则筛选") },
+                                text = { Text("按订阅 + 正则筛选") }, modifier = Modifier.menuChoice(!useManualNodes),
                                 onClick = {
                                     useManualNodes = false
                                     sourceExpanded = false
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("手动勾选节点") },
+                                text = { Text("手动勾选节点") }, modifier = Modifier.menuChoice(useManualNodes),
                                 onClick = {
                                     useManualNodes = true
                                     sourceExpanded = false
@@ -1980,6 +1978,7 @@ private fun ProxyGroupEditorDialog(
                         onExpandedChange = { subExpanded = it },
                     ) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = subSummaryText,
                             onValueChange = {},
                             readOnly = true,
@@ -1991,6 +1990,7 @@ private fun ProxyGroupEditorDialog(
                                 .fillMaxWidth(),
                         )
                         ExposedDropdownMenu(
+                            shape = menuShape, shadowElevation = 3.dp,
                             expanded = subExpanded,
                             onDismissRequest = { subExpanded = false },
                         ) {
@@ -2026,6 +2026,7 @@ private fun ProxyGroupEditorDialog(
                     }
 
                     OutlinedTextField(
+                        shape = RoundedCornerShape(14.dp),
                         value = aliasRegex,
                         onValueChange = { aliasRegex = it },
                         label = { Text("别名正则过滤（可选）") },
@@ -2058,6 +2059,7 @@ private fun ProxyGroupEditorDialog(
                         onExpandedChange = { tolExpanded = it },
                     ) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = tolSummaryText,
                             onValueChange = {},
                             readOnly = true,
@@ -2069,6 +2071,7 @@ private fun ProxyGroupEditorDialog(
                                 .fillMaxWidth(),
                         )
                         ExposedDropdownMenu(
+                            shape = menuShape, shadowElevation = 3.dp,
                             expanded = tolExpanded,
                             onDismissRequest = { tolExpanded = false },
                         ) {
@@ -2077,7 +2080,7 @@ private fun ProxyGroupEditorDialog(
                                 100 to "100 ms（默认）",
                                 200 to "200 ms（极稳）",
                             ).forEach { (ms, lbl) ->
-                                DropdownMenuItem(
+                                DropdownMenuItem(modifier = Modifier.menuChoice(!customTolMode && toleranceText.toIntOrNull() == ms),
                                     text = { Text(lbl) },
                                     onClick = {
                                         toleranceText = ms.toString()
@@ -2087,7 +2090,7 @@ private fun ProxyGroupEditorDialog(
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("自定义毫秒数...") },
+                                text = { Text("自定义毫秒数…") }, modifier = Modifier.menuChoice(customTolMode),
                                 onClick = {
                                     customTolMode = true
                                     tolExpanded = false
@@ -2097,6 +2100,7 @@ private fun ProxyGroupEditorDialog(
                     }
                     if (customTolMode) {
                         OutlinedTextField(
+                            shape = RoundedCornerShape(14.dp),
                             value = toleranceText,
                             onValueChange = { s -> toleranceText = s.filter { it.isDigit() }.take(4) },
                             label = { Text("自定义容差 (ms)") },
@@ -2156,12 +2160,14 @@ fun NodePickerInline(
     label: String,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig> = emptyList(),
-    outbound: OutboundRef,
+    outbound: OutboundRef?,
+    pending: String?,
+    onPending: (String) -> Unit,
     onChange: (OutboundRef) -> Unit,
 ) {
     var picker by remember { mutableStateOf("") }
-    val id = outbound.nodeIds.singleOrNull()
-    val direct = outbound.type == OutboundType.DIRECT
+    val id = outbound?.nodeIds?.singleOrNull()
+    val direct = outbound?.type == OutboundType.DIRECT
     val group = groups.firstOrNull { it.refId == id }
     val node = nodes.firstOrNull { it.id == id }
     val colors = MaterialTheme.colorScheme
@@ -2171,71 +2177,79 @@ fun NodePickerInline(
         id.startsWith(PROXY_GROUP_REF_PREFIX) -> "策略组"
         else -> "单节点"
     }
-    val shape = RoundedCornerShape(50)
-    Row(
-        modifier = Modifier.fillMaxWidth().selectableGroup()
-            .background(colors.surfaceContainerHigh, shape).padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        listOf("直连", "单节点", "策略组").forEach { title ->
-            val active = selected == title
-            val enabled = when (title) {
-                "单节点" -> nodes.any { !it.isInfoPlaceholder }
-                "策略组" -> groups.isNotEmpty()
-                else -> true
-            }
-            Box(
-                modifier = Modifier.weight(1f).clip(shape)
-                    .background(if (active) colors.primary else colors.surfaceContainerHigh)
-                    .selectable(selected = active, enabled = enabled, role = Role.RadioButton) {
-                        when (title) {
-                            "直连" -> if (!direct) onChange(OutboundRef())
-                            "单节点" -> picker = "节点"
-                            else -> picker = "策略组"
-                        }
-                    }
-                    .heightIn(min = 48.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    title, style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                    color = when {
-                        active -> colors.onPrimary
-                        enabled -> colors.onSurfaceVariant
-                        else -> colors.onSurface.copy(alpha = 0.38f)
-                    },
-                )
-            }
+    val hasNodes = nodes.any { !it.isInfoPlaceholder }
+    fun canChoose(title: String) = when (title) {
+        "单节点" -> hasNodes
+        "策略组" -> groups.isNotEmpty()
+        else -> false
+    }
+    fun openPicker(title: String) {
+        picker = if (title == "单节点") "节点" else "策略组"
+    }
+    val labels = listOf("直连", "单节点", "策略组")
+    val current = pending ?: selected
+    SlidingChoices(labels, labels.indexOf(current), enabled = { it == 0 || canChoose(labels[it]) }) {
+        val next = labels[it]
+        when {
+            it == 0 -> onChange(OutboundRef())
+            next == selected && outbound != null -> onChange(outbound)
+            else -> onPending(next)
         }
     }
-    if (!direct) {
-        val detail = when {
-            outbound.nodeIds.size > 1 -> "旧版组合 · 保留原有顺序"
-            group != null -> group.name
-            node != null -> node.name
-            else -> "代理不可用 · 请重新选择"
+    Column(Modifier.fillMaxWidth().animateContentSize(tween(180))) {
+        if (current == null && outbound == null) {
+            Text("请选择统一使用的出站方式", style = MaterialTheme.typography.bodySmall)
+        } else if (current != "直连") {
+            val detail = when {
+                pending != null -> "选择$pending"
+                outbound != null && outbound.nodeIds.size > 1 -> "旧版组合 · 保留原有顺序"
+                group != null -> group.name
+                node != null -> node.name
+                else -> "代理不可用 · 请重新选择"
+            }
+            val action = current?.takeIf { canChoose(it) }
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(colors.surfaceContainer)
+                .then(if (action != null) Modifier.clickable(role = Role.Button) { openPicker(action) } else Modifier)
+                .heightIn(min = 64.dp).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(38.dp).background(colors.primaryContainer, RoundedCornerShape(50)),
+                    contentAlignment = Alignment.Center) {
+                    Icon(if (current == "策略组") Icons.Rounded.FolderSpecial else Icons.Rounded.Hub,
+                        null, Modifier.size(21.dp), tint = colors.onPrimaryContainer)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(detail, style = MaterialTheme.typography.titleSmall)
+                    if (pending == null) {
+                        val sub = group?.mode?.labelZh ?: node?.subscriptionName.orEmpty()
+                        if (sub.isNotBlank()) Text(sub, style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    }
+                }
+                if (action != null) {
+                    if (pending == null) Text("更换", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(20.dp), tint = colors.primary)
+                }
+            }
         }
-        Text(detail, style = MaterialTheme.typography.bodyMedium,
-            color = if (group == null && node == null && outbound.nodeIds.size <= 1) colors.error else colors.primary)
     }
     if (picker.isEmpty()) return
     var query by remember { mutableStateOf("") }
     val options = remember(picker, nodes, groups) {
         if (picker == "策略组") groups.map { Triple(it.refId, it.name, it.mode.labelZh) }
-        else nodes.filterNot { it.isInfoPlaceholder }.map { Triple(it.id, it.name, it.subscriptionName + " · " + it.protocolBadgeZh) }
+        else nodes.filterNot { it.isInfoPlaceholder }.map { Triple(it.id, it.name, listOf(it.subscriptionName, it.protocolBadgeZh).filter(String::isNotBlank).joinToString(" · ")) }
     }
     AlertDialog(
         onDismissRequest = { picker = "" },
         title = { Text("$label · $picker") },
         text = {
             Column {
-                OutlinedTextField(query, { query = it }, singleLine = true,
+                OutlinedTextField(query, { query = it }, shape = RoundedCornerShape(14.dp), singleLine = true,
                     placeholder = { Text("搜索名称或订阅") }, modifier = Modifier.fillMaxWidth())
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
                     items(options.filter { it.second.contains(query.trim(), true) || it.third.contains(query.trim(), true) }) { option ->
-                        Row(Modifier.fillMaxWidth().clickable {
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                            .background(if (id == option.first) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+                            .clickable {
                             onChange(OutboundRef(OutboundType.PROXY, listOf(option.first)))
                             picker = ""
                         }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2296,6 +2310,7 @@ private fun MultiNodeSelectorDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
+                    shape = RoundedCornerShape(14.dp),
                     value = search,
                     onValueChange = { search = it },
                     placeholder = { Text("搜索策略组 / 节点名 / 协议 / 订阅...") },

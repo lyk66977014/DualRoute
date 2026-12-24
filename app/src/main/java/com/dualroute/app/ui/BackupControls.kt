@@ -16,7 +16,7 @@ import com.dualroute.app.data.*
 import kotlinx.coroutines.*
 
 @Composable
-internal fun BackupControls(nodes: ProxyNodeStore, policies: PolicyStore,
+internal fun BackupControls(nodes: ProxyNodeStore,
     onChanged: (String) -> Unit, notify: suspend (String) -> Unit) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
@@ -48,13 +48,6 @@ internal fun BackupControls(nodes: ProxyNodeStore, policies: PolicyStore,
             else scope.launch { notify("导出已中断，请重新导出") }
         }
     }
-    val json = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) runTask {
-            val data = policies.exportBackupJson(groups = nodes.currentGroups()).toByteArray()
-            withContext(Dispatchers.IO) { requireNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(data) } }
-            "规则已导出，不含节点和订阅"
-        }
-    }
     val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
         if (it != null) { source = it; mode = "导入完整备份" }
     }
@@ -65,33 +58,24 @@ internal fun BackupControls(nodes: ProxyNodeStore, policies: PolicyStore,
         OutlinedButton({ open.launch(arrayOf("*/*")) }, Modifier.weight(1f), enabled = !busy) { Text("导入配置") }
     }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-    Row {
-        TextButton({ json.launch("DualRoute-rules.json") }, enabled = !busy) { Text("仅导出规则 JSON") }
-        TextButton({ mode = "导入旧版 JSON" }, enabled = !busy) { Text("导入旧版 JSON") }
-    }
     if (mode.isEmpty()) return
-    val legacy = mode == "导入旧版 JSON"
     val exporting = mode == "导出完整备份"
     var value by remember(mode) { mutableStateOf("") }
     var repeat by remember(mode) { mutableStateOf("") }
     fun dismiss() { mode = ""; source = null }
     AlertDialog(onDismissRequest = ::dismiss, title = { Text(mode) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!exporting) Text(if (legacy) "替换规则和设置，合并旧版组与订阅。旧版不含节点凭据，缺失的绑定需手动处理。"
-                else "将替换本机配置。新手机需安装对应应用并授权 VPN。运行中的路由需重启后生效。")
-            if (legacy) OutlinedTextField(value, { value = it }, label = { Text("粘贴 JSON") }, maxLines = 5)
-            else {
-                @Composable fun field(v: String, title: String, change: (String) -> Unit) {
-                    OutlinedTextField(v, change, singleLine = true, label = { Text(title) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        visualTransformation = PasswordVisualTransformation())
-                }
-                field(value, if (exporting) "设置密码（至少 8 位）" else "备份密码") { value = it }
-                if (exporting) field(repeat, "再次输入密码") { repeat = it }
+            if (!exporting) Text("将替换本机配置。新手机需安装对应应用并授权 VPN。运行中的路由需重启后生效。")
+            @Composable fun field(v: String, title: String, change: (String) -> Unit) {
+                OutlinedTextField(v, change, singleLine = true, label = { Text(title) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation())
             }
+            field(value, if (exporting) "设置密码（至少 8 位）" else "备份密码") { value = it }
+            if (exporting) field(repeat, "再次输入密码") { repeat = it }
         }
     }, confirmButton = {
-        TextButton(enabled = if (legacy) value.isNotBlank() else value.length >= 8 && (!exporting || repeat == value),
+        TextButton(enabled = value.length >= 8 && (!exporting || repeat == value),
             onClick = {
                 val uri = source
                 val secret = value.toCharArray()
@@ -103,7 +87,7 @@ internal fun BackupControls(nodes: ProxyNodeStore, policies: PolicyStore,
                             create.launch("DualRoute.drbackup")
                             ""
                         } else {
-                            val result = if (legacy) nodes.restoreLegacy(String(secret)) else {
+                            val result = run {
                                 val file = withContext(Dispatchers.IO) {
                                     requireNotNull(resolver.openInputStream(requireNotNull(uri))).use(PortableBackup::read)
                                 }

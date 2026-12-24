@@ -18,6 +18,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BatchPolicyTest {
+    @Test fun batchMatchesTemplateForEveryPolicyAndPreservesDormantSettings() {
+        val proxy = OutboundRef(OutboundType.PROXY, listOf("test"))
+        for (policy in AppNetworkPolicy.entries) {
+            for (wifi in listOf(proxy, OutboundRef())) for (cell in listOf(proxy, OutboundRef())) {
+                val rule = AppRoutingRule(policy, wifi, cell, false)
+                val patch = RoutingPolicyPatch.fromRule(rule).visibleBatchPatch()
+                assertEquals(RoutingPolicyTemplate("id", "example", rule).applicationPatch(), patch)
+                val old = AppRoutingRule(AppNetworkPolicy.WIFI_FIRST, proxy, proxy, true)
+                val result = checkNotNull(patch).applyTo(old)
+                if (!policy.usesWifiOutbound) assertEquals(proxy, result.wifiOutbound)
+                if (!policy.usesCellularOutbound) assertEquals(proxy, result.cellularOutbound)
+                if (!rule.hasPreferredProxyBinding) assertTrue(result.fallbackOnProxyFailure)
+            }
+        }
+    }
+
+    @Test fun mixedBatchRequiresExplicitVisibleChoices() {
+        val a = AppRoutingRule(AppNetworkPolicy.WIFI_FIRST, OutboundRef(OutboundType.PROXY, listOf("test")))
+        val mixed = listOf(a, a.copy(wifiOutbound = OutboundRef(), fallbackOnProxyFailure = false)).commonRuleValues()
+        assertNull(mixed.visibleBatchPatch())
+        assertNull(mixed.copy(wifiOutbound = a.wifiOutbound).visibleBatchPatch())
+        assertEquals(OutboundRef(), mixed.copy(wifiOutbound = OutboundRef()).visibleBatchPatch()?.wifiOutbound)
+        assertNull(mixed.copy(policy = AppNetworkPolicy.SYSTEM_DEFAULT).visibleBatchPatch()!!.wifiOutbound)
+        assertNull(mixed.copy(policy = null).visibleBatchPatch())
+    }
+
     @Test fun customProbeMinutesNeverTruncateOrStripInvalidInput() {
         for (minutes in listOf(1, 3, 5, 10, 17, 1440)) {
             assertEquals(minutes, parseProbeMinutes(minutes.toString()))

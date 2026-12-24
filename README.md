@@ -4,24 +4,30 @@
 
 ## Beta 下载
 
-V0.8.6-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
+V0.8.7-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
 
-[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.6-beta/DualRoute-v0.8.6-arm64-release.apk)
+[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.7-beta/DualRoute-v0.8.7-arm64-release.apk)
 
-[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.6-beta/DualRoute-v0.8.6-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.6-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.7-beta/DualRoute-v0.8.7-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.7-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
 
 [Android 10–12 可使用 V0.8.4-beta](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta)
+
+## 分应用策略
+
+- 搜索框左侧进入多选，右侧管理策略模板。列表顶部下拉刷新，安装和卸载应用后列表也会自动更新。
+- 批量配置与单应用使用同一套编辑器。只统一当前策略适用的选项，隐藏的出站和回退设置保留。所选应用的出站不一致时，需要先明确选择。
+- 删除节点、策略组或订阅前会提示相关应用和模板。请留意备用网络是否可能使用移动数据。
 
 ## 代理检测与回退
 
 在设置中选择检测网址和间隔，保存后策略编辑页与模板会显示新的分钟数。路由运行时，请按提示重启路由以应用更改。
 
-- 选择「允许切换」时，首选网络可用但代理持续故障，达到等待时间并确认故障后才尝试备用网络。使用移动数据可能产生漫游费用。
+- 选择切换到备用网络时，首选网络可用但代理持续故障，达到等待时间并确认故障后才尝试备用网络。使用移动数据可能产生漫游费用。
 - 选择「等待代理恢复」时，应用不会仅因代理故障切换网络。首选物理网络本身不可用时，优先策略仍会尝试备用网络。要始终禁用移动数据，请选「仅 Wi-Fi」。
 
 ## 换机与备份
 
-在设置中导出加密配置文件，在新设备导入并重新授权 VPN。请单独保管密码。旧版规则 JSON 不含节点密码，缺失引用需要重新绑定。导入完整备份会替换当前配置，运行中的路由需重启才能生效。
+在设置中导出加密配置文件，在新设备导入并重新授权 VPN。请单独保管密码。本版仅提供完整加密备份的导入和导出，不再提供旧版规则 JSON 入口。导入完整备份会替换当前配置，运行中的路由需重启才能生效。
 
 ## 核心特性
 - **四类六种分应用物理网络策略**：

@@ -103,10 +103,11 @@ private fun <T> ProbeDropdown(
                     ExposedDropdownMenuDefaults.TrailingIcon(expanded)
                 }
             }
-            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            ExposedDropdownMenu(shape = menuShape, shadowElevation = 3.dp, expanded = expanded, onDismissRequest = { expanded = false }) {
                 (options + listOf(null)).forEach { option ->
                     DropdownMenuItem(
                         text = { Box(Modifier.padding(vertical = 6.dp)) { optionText(option) } },
+                        modifier = Modifier.menuChoice(selected == option),
                         colors = MenuDefaults.itemColors(textColor = if (selected == option) colors.primary else colors.onSurface),
                         onClick = { onSelect(option); expanded = false },
                     )
