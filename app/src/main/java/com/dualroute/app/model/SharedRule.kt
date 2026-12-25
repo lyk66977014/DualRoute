@@ -1,13 +1,27 @@
 package com.dualroute.app.model
 
-internal data class SharedRule(val rule: AppRoutingRule, val conflict: Boolean)
+internal data class SharedRule(val rule: AppRoutingRule, val conflict: Boolean) {
+    // Only active fields are shared. An editor may restore its own package's dormant fields.
+    fun forMember(previous: AppRoutingRule): AppRoutingRule = if (conflict) rule else rule.copy(
+        wifiOutbound = if (rule.policy.usesWifiOutbound) rule.wifiOutbound else previous.wifiOutbound,
+        cellularOutbound = if (rule.policy.usesCellularOutbound) rule.cellularOutbound else previous.cellularOutbound,
+        fallbackOnProxyFailure = if (rule.hasPreferredProxyBinding) rule.fallbackOnProxyFailure else previous.fallbackOnProxyFailure,
+    )
+}
 
-// Android's network owner is a UID. Never resolve two different policies by iteration order.
 internal fun sharedRule(rules: Collection<AppRoutingRule>): SharedRule {
     val active = rules.filter { it.policy != AppNetworkPolicy.SYSTEM_DEFAULT }
-    val conflict = active.map { it.effectiveOutboundConfig() }.distinct().size > 1
-    val base = active.firstOrNull() ?: rules.firstOrNull() ?: AppRoutingRule()
-    return SharedRule(if (conflict) base.copy(policy = AppNetworkPolicy.BLOCK_ALL) else base, conflict)
+        .map { it.effectiveOutboundConfig() }.distinct()
+    if (active.size > 1) return SharedRule(
+        AppRoutingRule(policy = AppNetworkPolicy.BLOCK_ALL, fallbackOnProxyFailure = false), true,
+    )
+    val common = AppRoutingRule(
+        wifiOutbound = rules.map { it.wifiOutbound }.distinct().singleOrNull() ?: OutboundRef(),
+        cellularOutbound = rules.map { it.cellularOutbound }.distinct().singleOrNull() ?: OutboundRef(),
+        fallbackOnProxyFailure = rules.map { it.fallbackOnProxyFailure }.distinct().singleOrNull() ?: false,
+    )
+    val shared = SharedRule(active.singleOrNull() ?: common, false)
+    return shared.copy(rule = shared.forMember(common))
 }
 
 internal fun AppRoutingRule.migrateCandidates(groups: Map<List<String>, String>): AppRoutingRule {

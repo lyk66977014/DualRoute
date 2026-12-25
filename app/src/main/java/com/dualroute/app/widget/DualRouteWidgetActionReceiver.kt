@@ -23,7 +23,7 @@ class DualRouteWidgetActionReceiver : BroadcastReceiver() {
         val appCtx = context.applicationContext
         when (action) {
             ACTION_TOGGLE_VPN -> {
-                val running = DualRouteVpnService.uiState.value.running
+                val running = DualRouteVpnService.runningForToggle()
                 if (running) {
                     DualRouteVpnService.stop(appCtx)
                 } else {

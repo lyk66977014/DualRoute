@@ -9,23 +9,60 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Versioned, authenticated portable format. No device key or password is exported. */
+import java.security.MessageDigest
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/** Version 2 is plaintext. Its checksum detects corruption, not malicious modifications. */
 internal object PortableBackup {
+    private val plainMagic = "DualRoute/2/plain\n".toByteArray()
+    private const val digestSize = 32
+    private val timestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT)
+    fun filename(version: String, now: LocalDateTime = LocalDateTime.now()) =
+        "DualRoute_v" + version + "_" + now.format(timestamp) + ".drbackup"
+
+    fun isEncrypted(file: ByteArray): Boolean {
+        require(file.size <= limit)
+        if (file.size >= headerSize + 16 && file.copyOf(magic.size).contentEquals(magic)) return true
+        require(file.size > plainMagic.size + digestSize && file.copyOf(plainMagic.size).contentEquals(plainMagic)) {
+            "文件格式或备份版本不受支持"
+        }
+        return false
+    }
+
+    fun pack(plain: ByteArray): ByteArray {
+        val offset = plainMagic.size + digestSize
+        require(plain.isNotEmpty() && plain.size <= limit - offset)
+        return ByteArray(offset + plain.size).also {
+            plainMagic.copyInto(it)
+            MessageDigest.getInstance("SHA-256").digest(plain).copyInto(it, plainMagic.size)
+            plain.copyInto(it, offset)
+        }
+    }
+
     private val magic = "DualRoute/1\n".toByteArray()
     private const val limit = 24 * 1024 * 1024
     private val headerSize = magic.size + 16 + 12
     private val random = SecureRandom()
 
     fun read(input: InputStream): ByteArray {
-        val bytes = ByteArrayOutputStream()
-        val buf = ByteArray(32768)
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            require(bytes.size() + n <= limit) { "备份文件过大" }
-            bytes.write(buf, 0, n)
+        val bytes = object : ByteArrayOutputStream() {
+            fun wipe() { buf.fill(0) }
         }
-        return bytes.toByteArray()
+        val buf = ByteArray(32768)
+        try {
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                require(bytes.size() + n <= limit) { "备份文件过大" }
+                bytes.write(buf, 0, n)
+            }
+            return bytes.toByteArray()
+        } finally {
+            buf.fill(0)
+            bytes.wipe()
+        }
     }
 
     private fun crypt(mode: Int, input: ByteArray, header: ByteArray, password: CharArray): ByteArray {
@@ -50,7 +87,15 @@ internal object PortableBackup {
         return header + crypt(Cipher.ENCRYPT_MODE, plain, header, password)
     }
 
-    fun open(file: ByteArray, password: CharArray): ByteArray {
+    fun open(file: ByteArray, password: CharArray?): ByteArray {
+        if (!isEncrypted(file)) {
+            val offset = plainMagic.size + digestSize
+            val hash = MessageDigest.getInstance("SHA-256")
+            hash.update(file, offset, file.size - offset)
+            require(hash.digest().contentEquals(file.copyOfRange(plainMagic.size, offset))) { "备份已损坏" }
+            return file.copyOfRange(offset, file.size)
+        }
+        requireNotNull(password)
         require(file.size in (headerSize + 16)..limit && file.copyOf(magic.size).contentEquals(magic)) {
             "文件格式或备份版本不受支持"
         }

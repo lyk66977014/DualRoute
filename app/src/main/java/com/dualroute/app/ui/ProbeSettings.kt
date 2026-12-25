@@ -27,6 +27,10 @@ internal fun ProbeSettings(settings: AppSettings, save: (String, Int) -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("代理检测与回退", style = MaterialTheme.typography.titleMedium)
             Text("${preset?.first ?: "自定义网址"} · ${settings.probeMinutes} 分钟", color = MaterialTheme.colorScheme.primary)
+            if (!settings.proxyIpv6Enabled && runCatching { java.net.URI(settings.probeUrl).host?.contains(':') == true }.getOrDefault(false)) {
+                Text("检测网址使用 IPv6 地址，当前已暂停代理检测。请改用域名、IPv4 地址或开启代理 IPv6。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
             Text("自动选择组按此间隔测速。主网络代理故障时，至少等待这段时间才允许切换备用网络。单节点正常时不做周期测速。",
                 style = MaterialTheme.typography.bodySmall)
         }

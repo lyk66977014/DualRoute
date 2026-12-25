@@ -27,8 +27,8 @@ android {
         applicationId = "com.dualroute.app"
         minSdk = 33
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.8.7-beta"
+        versionCode = 16
+        versionName = "0.8.8-beta"
 
         val arm64Only = (project.findProperty("arm64Only") as? String)?.equals("true", ignoreCase = true) == true
         ndk {
@@ -69,6 +69,7 @@ android {
     }
 
     packaging {
+        resources.excludes += "DebugProbesKt.bin"
         jniLibs {
             useLegacyPackaging = false
         }

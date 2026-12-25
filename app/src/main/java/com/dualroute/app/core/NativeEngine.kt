@@ -56,8 +56,10 @@ object NativeEngine {
         probeUrl: String = "",
         fallbackWaitSec: Int = 300,
         probeEpoch: Long = 0L,
+        manual: Boolean = false,
         probeWifi: Boolean = false,
         probeCellular: Boolean = false,
+        proxyIpv6Enabled: Boolean = false,
     ): String {
         val rulesObj = JSONObject()
         for ((uid, rule) in uidRules) {
@@ -123,15 +125,17 @@ object NativeEngine {
             .put("lanBypass", lanBypass)
             .put("resetFallbackOnRecovery", resetFallbackOnRecovery)
             .put("proxyFeatureEnabled", proxyFeatureEnabled)
+            .put("proxyIPv4Only", !proxyIpv6Enabled)
             .put("proxyDns", JSONArray(proxyDns))
             .put("probeUrl", probeUrl)
             .put("fallbackWaitSec", fallbackWaitSec)
             .put("probeEpoch", probeEpoch)
+            .put("manual", manual)
             .put("wifi", probeWifi)
             .put("cellular", probeCellular)
             .put("proxyNodes", nodesArr)
             .put("rules", rulesObj)
-            .toString()
+            .toString().forNativeJson()
     }
 
     fun getStats(): EngineStatsUi {
@@ -174,29 +178,32 @@ object NativeEngine {
                     )
                 }
             }
-            val nodeHealthMap = HashMap<String, ProxyHealthUi>()
-            val hObj = obj.optJSONObject("nodeHealth")
-            if (hObj != null) {
-                val keys = hObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val h = hObj.optJSONObject(k) ?: continue
-                    nodeHealthMap[k] = ProxyHealthUi(
-                        pathKey = h.optString("pathKey", k),
-                        kind = h.optString("kind"),
-                        nodeId = h.optString("nodeId"),
-                        status = h.optString("status"),
-                        latencyMs = h.optLong("latencyMs"),
-                        lastError = h.optString("lastError"),
-                        lastCheckedAt = h.optLong("lastCheckedAt"),
-                        exitIpv4 = h.optString("exitIpv4"),
-                        exitIpv6 = h.optString("exitIpv6"),
-                        exitLoc = h.optString("exitLoc"),
-                        hasV4 = h.optBoolean("hasV4", false),
-                        hasV6 = h.optBoolean("hasV6", false),
-                        exitChecked = h.optBoolean("exitChecked", false),
-                    )
+            fun readHealth(field: String): Map<String, ProxyHealthUi> {
+                val nodeHealthMap = HashMap<String, ProxyHealthUi>()
+                val hObj = obj.optJSONObject(field)
+                if (hObj != null) {
+                    val keys = hObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val h = hObj.optJSONObject(k) ?: continue
+                        nodeHealthMap[k] = ProxyHealthUi(
+                            pathKey = h.optString("pathKey", k),
+                            kind = h.optString("kind"),
+                            nodeId = h.optString("nodeId"),
+                            status = h.optString("status"),
+                            latencyMs = h.optLong("latencyMs"),
+                            lastError = h.optString("lastError"),
+                            lastCheckedAt = h.optLong("lastCheckedAt"),
+                            exitIpv4 = h.optString("exitIpv4"),
+                            exitIpv6 = h.optString("exitIpv6"),
+                            exitLoc = h.optString("exitLoc"),
+                            hasV4 = h.optBoolean("hasV4", false),
+                            hasV6 = h.optBoolean("hasV6", false),
+                            exitChecked = h.optBoolean("exitChecked", false),
+                        )
+                    }
                 }
+                return nodeHealthMap
             }
             EngineStatsUi(
                 running = obj.optBoolean("running"),
@@ -210,9 +217,20 @@ object NativeEngine {
                 dnsCellCount = obj.optLong("dnsCellCount"),
                 uidStats = uidStatsMap,
                 groupActivity = groupActivity,
-                nodeHealth = nodeHealthMap,
+                nodeHealth = readHealth("nodeHealth"),
+                manualResults = readHealth("manualResults"),
                 recentEvents = events.reversed(),
             )
         }.getOrDefault(EngineStatsUi())
+    }
+}
+
+// JNI uses Modified UTF-8. JSON escapes preserve UTF-16 pairs without changing the JNI ABI.
+internal fun String.forNativeJson(): String {
+    if (none { it.isSurrogate() }) return this
+    return buildString {
+        for (c in this@forNativeJson) {
+            if (c.isSurrogate()) append("\\u").append(c.code.toString(16)) else append(c)
+        }
     }
 }

@@ -10,6 +10,9 @@ import com.dualroute.app.model.SubscriptionConfig
 import com.dualroute.app.model.expandOutboundRef
 import com.google.crypto.tink.Aead
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -373,13 +376,57 @@ class P1KeystoreVaultTest {
             // expected
         }
     }
-    private fun prefs(): PolicyStore {
+    private fun prefs(afterWrite: () -> Unit = {}): PolicyStore {
         val memory = object : androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> {
             override val data = kotlinx.coroutines.flow.MutableStateFlow(androidx.datastore.preferences.core.emptyPreferences())
             override suspend fun updateData(transform: suspend (androidx.datastore.preferences.core.Preferences) ->
-                androidx.datastore.preferences.core.Preferences) = transform(data.value).also { data.value = it }
+                androidx.datastore.preferences.core.Preferences) = transform(data.value).also { data.value = it; afterWrite() }
         }
         return PolicyStore(memory)
+    }
+
+    @Test fun configLockProtectsCatalogRulesSettingsAndBackup() = runBlocking {
+        val policy = prefs()
+        val store = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            policies = policy, onLogWarn = {}, onLogError = {})
+        store.saveNode(sampleNode())
+        val before = store.currentNodes()
+        val oldSettings = policy.currentSettings()
+        val pass = "local fixture".toCharArray()
+        val backup = store.exportPortable(pass)
+        suspend fun blocked(action: suspend () -> Unit) {
+            val error = runCatching { action() }.exceptionOrNull()
+            assertTrue(error is kotlinx.coroutines.CancellationException)
+        }
+        assertTrue(ConfigLock.change(false, true))
+        try {
+            blocked { policy.setProxyIpv6Enabled(true) }
+            blocked { policy.setLanBypassEnabled(false) }
+            blocked { policy.resetAllPolicies() }
+            blocked { policy.setPolicy("app", com.dualroute.app.model.AppNetworkPolicy.WIFI_ONLY) }
+            blocked { policy.saveRoutingTemplate(null, "test", com.dualroute.app.model.AppRoutingRule()) }
+            blocked { store.saveSubscription(sampleSub()) }
+            blocked { store.saveGroup(sampleGroup()) }
+            blocked { store.deleteNode(before.single().id) }
+            blocked { store.addNodesBatch(listOf(sampleNode("n2"))) }
+            blocked { store.exportPortable(pass) }
+            blocked { store.restorePortable(backup, pass) }
+            assertEquals(oldSettings, policy.currentSettings())
+            assertEquals(before, store.currentNodes())
+        } finally {
+            assertTrue(ConfigLock.change(true, false))
+        }
+        policy.setProxyIpv6Enabled(true)
+        assertTrue(policy.currentSettings().proxyIpv6Enabled)
+    }
+
+    @Test fun cannotLockDuringTransactionOrBypassFailedPersistence() = runBlocking {
+        val gate = EditGate()
+        gate.editing { assertFalse(gate.change(false, true)) }
+        assertTrue(gate.change(false, true))
+        gate.initialize(true) { false }
+        assertFalse(gate.change(true, false))
+        assertTrue(gate.locked.value)
     }
 
     @Test
@@ -416,6 +463,24 @@ class P1KeystoreVaultTest {
         assertEquals(a.currentSubscriptions(), target().currentSubscriptions())
         assertEquals(src.currentSettings(), dst.currentSettings())
         assertEquals(rule, dst.currentSettings().rules["example.app"])
+        val direct = a.exportPortable()
+        assertFalse(PortableBackup.isEncrypted(direct))
+        assertTrue(PortableBackup.isEncrypted(file))
+        val damaged = direct.clone()
+        damaged[damaged.lastIndex] = (damaged.last().toInt() xor 1).toByte()
+        b.saveNode(sampleNode("before"))
+        assertTrue(runCatching { b.restorePortable(damaged) }.isFailure)
+        assertTrue(target().currentNodes().any { it.id == "before" })
+        assertEquals(0, b.restorePortable(direct).unresolvedCount)
+        assertEquals(a.currentNodes(), target().currentNodes())
+        assertEquals(a.currentGroups(), target().currentGroups())
+        assertEquals(a.currentSubscriptions(), target().currentSubscriptions())
+        assertEquals(src.currentSettings(), dst.currentSettings())
+    }
+
+    @Test fun backupName() {
+        assertEquals("DualRoute_v0.8.8-beta_20261225_153025.drbackup",
+            PortableBackup.filename("0.8.8-beta", java.time.LocalDateTime.of(2026,12,25,15,30,25)))
     }
 
     @Test
@@ -549,5 +614,71 @@ class P1KeystoreVaultTest {
         assertEquals(expected,p.currentSettings().routingTemplates.single().rule)
         assertEquals(expected,p.currentSettings().rules.getValue("fixture.app"))
         assertTrue(store().currentGroups().isEmpty())
+    }
+
+    @Test fun portableDefaultsAndValidationAreAtomic() = runBlocking {
+        val p = prefs()
+        val store = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            policies = p, onLogWarn = {}, onLogError = {})
+        val root = JSONObject(String(PortableBackup.open(store.exportPortable(), null), Charsets.UTF_8))
+        val custom = listOf("wifi", "cellular", "proxy")
+        custom.forEach { root.remove(it + "CustomDns") }
+        root.remove("autoStartDelaySec")
+        p.setAutoStartDelaySec(30)
+        p.setWifiDns(com.dualroute.app.model.WifiDnsMode.CUSTOM, "192.0.2.1")
+        p.setCellularDns(com.dualroute.app.model.CellularDnsMode.CUSTOM, "192.0.2.2")
+        p.setProxyDns(com.dualroute.app.model.ProxyDnsMode.CUSTOM, "192.0.2.3")
+        var marks = 0
+        suspend fun restore(doc: JSONObject) = store.restorePortable(PortableBackup.pack(doc.toString().toByteArray())) { marks++ }
+        val before = p.currentSettings()
+        for (n in custom) {
+            for (bad in listOf(12345, JSONObject.NULL, true, JSONObject())) {
+                assertTrue(runCatching { restore(JSONObject(root.toString()).put(n + "CustomDns", bad)) }.isFailure)
+            }
+            assertTrue(runCatching { restore(JSONObject(root.toString()).put(n + "DnsMode", "custom")) }.isFailure)
+        }
+        assertEquals(before, p.currentSettings())
+        assertEquals(0, marks)
+        restore(root)
+        assertEquals(1, marks)
+        val after = p.currentSettings()
+        assertEquals(20, after.autoStartDelaySec)
+        assertEquals(listOf("", "", ""), listOf(after.wifiCustomDns, after.cellularCustomDns, after.proxyCustomDns))
+    }
+
+    @Test fun cancellationAtCommitStillPublishesRestore() = runBlocking {
+        var cancel: Job? = null
+        val p = prefs { cancel?.cancel() }
+        val store = ProxyNodeStore(tempDir.newFolder(), ControllableBackend(), ProxyNodeStore.StoreRuntimeState(),
+            policies = p, onLogWarn = {}, onLogError = {})
+        p.setAutoStartDelaySec(30)
+        val bytes = store.exportPortable()
+        p.setAutoStartDelaySec(15)
+        var marks = 0
+        val caller = launch {
+            cancel = coroutineContext[Job]
+            store.restorePortable(bytes) { marks++ }
+        }
+        caller.join()
+        assertTrue(caller.isCancelled)
+        assertEquals(1, marks)
+        assertEquals(30, p.currentSettings().autoStartDelaySec)
+    }
+
+    @Test fun subscriptionEncodesOnlyQuerySpaces() {
+        val base = "https://example.org/path%20one?"
+        assertEquals(base + "k=a%20b+c%20d%2F&n=1#x y", subscriptionRequestUrl(base + "k=a b+c%20d%2F&n=1#x y"))
+        assertEquals(base, subscriptionRequestUrl(base))
+    }
+
+    @Test fun manualProbeIsNotARouteFault() {
+        val live = com.dualroute.app.model.ProxyHealthUi(pathKey = "k", kind = "WIFI", nodeId = "id",
+            status = "HEALTHY", lastCheckedAt = 1)
+        val bad = live.copy(status = "UNHEALTHY", lastCheckedAt = 2)
+        val stats = com.dualroute.app.model.EngineStatsUi(nodeHealth = mapOf("k" to live), manualResults = mapOf("k" to bad))
+        fun label(s: com.dualroute.app.model.EngineStatsUi) = com.dualroute.app.ui.healthLabel(s.displayHealth().getValue("k"))
+        assertEquals("正常 · 测速失败", label(stats))
+        assertEquals("测速失败", label(stats.copy(nodeHealth = emptyMap())))
+        assertEquals("故障", label(stats.copy(nodeHealth = mapOf("k" to bad), manualResults = mapOf("k" to live.copy(lastCheckedAt = 3)))))
     }
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -120,7 +121,8 @@ func (h *HttpConnectOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, 
 		return nil, wrapProxyTransportError(fmt.Errorf("http connect write: %w", err))
 	}
 
-	br := bufio.NewReader(conn)
+	headers := &io.LimitedReader{R: conn, N: 16 << 10}
+	br := bufio.NewReader(headers)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		_ = conn.Close()
@@ -138,6 +140,7 @@ func (h *HttpConnectOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, 
 		}
 	}
 
+	headers.N = 1<<63 - 1 // keep buffered tunnel payload readable
 	parts := strings.SplitN(strings.TrimSpace(statusLine), " ", 3)
 	if len(parts) < 2 {
 		_ = conn.Close()

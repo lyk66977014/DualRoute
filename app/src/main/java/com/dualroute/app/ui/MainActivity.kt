@@ -55,8 +55,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -148,6 +150,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -157,7 +162,11 @@ import com.dualroute.app.data.AppSettings
 import com.dualroute.app.model.sharedRule
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
+import com.dualroute.app.data.ConfigLock
 import com.dualroute.app.data.PolicyStore
+import android.hardware.biometrics.BiometricPrompt
+import android.hardware.biometrics.BiometricManager
+import android.os.CancellationSignal
 import com.dualroute.app.data.ProxyNodeStore
 import com.dualroute.app.data.ProxyUriParser
 import com.dualroute.app.model.AppNetworkPolicy
@@ -191,6 +200,58 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+
+    private var prompt: CancellationSignal? = null
+
+    private fun toggleLock(expectedLocked: Boolean) {
+        if (prompt != null || expectedLocked != ConfigLock.locked.value) return
+        fun message(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+        val methods = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val manager = getSystemService(BiometricManager::class.java)
+        if (manager?.canAuthenticate(methods) != BiometricManager.BIOMETRIC_SUCCESS) {
+            message("系统身份验证不可用，请检查系统锁屏密码或生物识别设置")
+            return
+        }
+        if (!expectedLocked) {
+            if (ConfigLock.change(false, true)) {
+                pendingQrCallback = null
+                message("配置已锁定，仍可启停 VPN")
+            } else message("暂时无法锁定，请稍后重试")
+            return
+        }
+        val request = CancellationSignal()
+        prompt = request
+        try {
+            BiometricPrompt.Builder(this)
+                .setTitle("解锁配置")
+                .setSubtitle("验证身份后可修改双网路由配置")
+                .setAllowedAuthenticators(methods)
+                .build()
+                .authenticate(request, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        if (prompt !== request || request.isCanceled || isFinishing || isDestroyed) return
+                        prompt = null
+                        message(if (ConfigLock.change(true, false)) "配置已解锁" else "解锁失败，请重试")
+                    }
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (prompt !== request) return
+                        prompt = null
+                        message("配置仍已锁定")
+                    }
+                })
+        } catch (_: RuntimeException) {
+            prompt = null
+            request.cancel()
+            message("系统验证不可用，配置仍已锁定")
+        }
+    }
+
+    override fun onDestroy() {
+        prompt?.cancel()
+        prompt = null
+        super.onDestroy()
+    }
 
     private lateinit var policyStore: PolicyStore
     private lateinit var nodeStore: ProxyNodeStore
@@ -238,52 +299,59 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             DualRouteTheme {
-                DualRouteApp(
-                    policyStore = policyStore,
-                    nodeStore = nodeStore,
-                    onToggleService = { start ->
-                        if (start) {
-                            val consent = VpnService.prepare(this)
-                            if (consent != null) {
-                                vpnConsentLauncher.launch(consent)
+                val locked by ConfigLock.locked.collectAsState()
+                val tab = remember { mutableIntStateOf(0) }
+                androidx.compose.runtime.key(locked) {
+                    DualRouteApp(
+                        locked = locked,
+                        tab = tab,
+                        onLockClick = { toggleLock(locked) },
+                        policyStore = policyStore,
+                        nodeStore = nodeStore,
+                        onToggleService = { start ->
+                            if (start) {
+                                val consent = VpnService.prepare(this)
+                                if (consent != null) {
+                                    vpnConsentLauncher.launch(consent)
+                                } else {
+                                    DualRouteVpnService.start(this)
+                                }
                             } else {
-                                DualRouteVpnService.start(this)
+                                DualRouteVpnService.stop(this)
                             }
-                        } else {
-                            DualRouteVpnService.stop(this)
-                        }
-                    },
-                    onConfigChanged = { reason -> DualRouteVpnService.markConfigPendingRestart(reason) },
-                    onRequestApplyConfig = { confirmedPkgs, confirmedLockdown ->
-                        DualRouteVpnService.restartToApplyConfig(
-                            context = this,
-                            confirmedAllowlist = confirmedPkgs,
-                            confirmedLockdownEnabled = confirmedLockdown,
-                        )
-                    },
-                    onDismissAllowlistConfirm = { DualRouteVpnService.dismissAllowlistConfirmation() },
-                    onRequestLocationPerm = {
-                        locationPermLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.ACCESS_FINE_LOCATION,
-                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                        },
+                        onConfigChanged = { reason -> DualRouteVpnService.markConfigPendingRestart(reason) },
+                        onRequestApplyConfig = { confirmedPkgs, confirmedLockdown ->
+                            DualRouteVpnService.restartToApplyConfig(
+                                context = this,
+                                confirmedAllowlist = confirmedPkgs,
+                                confirmedLockdownEnabled = confirmedLockdown,
                             )
-                        )
-                    },
-                    onLaunchQrScanner = { callback ->
-                        pendingQrCallback = callback
-                        val opts = ScanOptions().apply {
-                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("请对准节点分享二维码（vless / hy2 / ss / trojan / vmess）")
-                            setBeepEnabled(false)
-                            setOrientationLocked(false)
-                        }
-                        qrScanLauncher.launch(opts)
-                    },
-                    loadRawInstalledApps = { includeSystemLabels, managedPackages ->
-                        withContext(Dispatchers.IO) { queryRawApps(includeSystemLabels, managedPackages) }
-                    },
-                )
+                        },
+                        onDismissAllowlistConfirm = { DualRouteVpnService.dismissAllowlistConfirmation() },
+                        onRequestLocationPerm = {
+                            locationPermLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                                )
+                            )
+                        },
+                        onLaunchQrScanner = { callback ->
+                            pendingQrCallback = callback
+                            val opts = ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("请对准节点分享二维码（vless / hy2 / ss / trojan / vmess）")
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            }
+                            qrScanLauncher.launch(opts)
+                        },
+                        loadRawInstalledApps = { includeSystemLabels, managedPackages ->
+                            withContext(Dispatchers.IO) { queryRawApps(includeSystemLabels, managedPackages) }
+                        },
+                    )
+                }
             }
         }
     }
@@ -364,6 +432,9 @@ private data class RestartBannerState(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DualRouteApp(
+    locked: Boolean,
+    tab: androidx.compose.runtime.MutableIntState,
+    onLockClick: () -> Unit,
     policyStore: PolicyStore,
     nodeStore: ProxyNodeStore,
     onToggleService: (Boolean) -> Unit,
@@ -397,8 +468,9 @@ private fun DualRouteApp(
     }.collectAsState(initial = RestartBannerState())
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val backups = rememberBackupActions(nodeStore, onConfigChanged) { snackbarHostState.showSnackbar(it) }
 
-    if (settings.legacyProxyPending) {
+    if (!locked && settings.legacyProxyPending) {
         var migrating by remember { mutableStateOf(false) }
         var failed by remember { mutableStateOf(false) }
         fun migrate(restore: Boolean) {
@@ -432,7 +504,7 @@ private fun DualRouteApp(
     }
 
     LaunchedEffect(storeHealth.status, storeHealth.message) {
-        if (storeHealth.isLocked) {
+        if (!locked && storeHealth.isLocked) {
             val actionText = if (storeHealth.status == com.dualroute.app.data.EncryptedStoreStatus.BACKUP_READ_ONLY) {
                 "重试修复"
             } else {
@@ -461,7 +533,7 @@ private fun DualRouteApp(
         }
     }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by tab
     var rawApps by remember { mutableStateOf<List<RawInstalledApp>>(emptyList()) }
     val pendingManagedPackages = remember(settings.rules, rawApps) {
         rawApps.mapNotNullTo(hashSetOf()) { app ->
@@ -531,7 +603,7 @@ private fun DualRouteApp(
     }
 
     LaunchedEffect(storeHealth.status, settings.rules, settings.routingTemplates) {
-        if (!storeHealth.isLocked && !settings.legacyProxyPending) {
+        if (!locked && !storeHealth.isLocked && !settings.legacyProxyPending) {
             try {
                 if (policyStore.migrateCandidates(nodeStore)) {
                     onConfigChanged("旧版候选节点已按顺序保存为故障转移组")
@@ -560,7 +632,9 @@ private fun DualRouteApp(
     }
     pendingShared?.let { (targets, patch) ->
         val linked = targets.flatMap { peers[it].orEmpty() }.toSet()
-        val labels = rawApps.filter { it.packageName in linked }.joinToString("\n") { "${it.label} · ${it.packageName}" }
+        val labels = rawApps.filter { it.packageName in linked }.joinToString("\n") {
+            if (it.label == it.packageName) it.packageName else "${it.label} · ${it.packageName}"
+        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { pendingShared = null },
             title = { Text("共同应用网络策略？") },
@@ -584,11 +658,13 @@ private fun DualRouteApp(
             }
             .map { app ->
                 val members = peers[app.packageName] ?: listOf(app.packageName)
-                val shared = sharedRule(members.mapNotNull(settings.rules::get))
-                val rule = if (shared.rule.policy == AppNetworkPolicy.SYSTEM_DEFAULT)
-                    settings.rules[app.packageName] ?: shared.rule else shared.rule
+                val memberRules = members.map { settings.rules[it] ?: AppRoutingRule() }
+                val shared = sharedRule(memberRules)
+                val rule = shared.forMember(settings.rules[app.packageName] ?: AppRoutingRule())
                 InstalledAppItem(
                     sharedCount = members.size, sharedConflict = shared.conflict,
+                    sharedPartiallyManaged = rule.policy != AppNetworkPolicy.SYSTEM_DEFAULT &&
+                        memberRules.any { it.policy == AppNetworkPolicy.SYSTEM_DEFAULT },
                     packageName = app.packageName,
                     label = app.label,
                     uid = app.uid,
@@ -659,6 +735,11 @@ private fun DualRouteApp(
         },
         topBar = {
             CenterAlignedTopAppBar(
+                actions = {
+                    if (locked || selectedTab == 0) {
+                        LockButton(locked, onLockClick)
+                    }
+                },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -856,6 +937,7 @@ private fun DualRouteApp(
         ) { page ->
             when (page) {
                 0 -> HomeScreen(
+                    canProbe = !locked && !restartBanner.pending,
                     settings = settings,
                     onToggle = onToggleService,
                     onRequestLocationPerm = onRequestLocationPerm,
@@ -863,6 +945,9 @@ private fun DualRouteApp(
                     onGoNodes = { selectedTab = 2 },
                 )
                 1 -> AppsScreen(
+                    uidPeers = peers,
+                    locked = locked,
+                    onUnlock = onLockClick,
                     apps = apps,
                     proxyNodes = proxyNodes,
                     proxyGroups = proxyGroups,
@@ -875,12 +960,14 @@ private fun DualRouteApp(
                             appRevision++
                         }
                     },
-                    onSaveRule = { pkg, rule -> saveRules(setOf(pkg), RoutingPolicyPatch.fromRule(rule)) },
+                    onSaveRule = { pkg, patch -> saveRules(setOf(pkg), patch) },
                     onApplyBatchPatch = { pkgs, patch -> saveRules(pkgs, patch) },
                     onSaveTemplate = policyStore::saveRoutingTemplate,
                     onDeleteTemplate = policyStore::deleteRoutingTemplate,
                 )
-                2 -> NodesScreen(
+                2 -> if (locked) {
+                    LockedNodes(proxyNodes, proxyGroups, subscriptions, onLockClick)
+                } else NodesScreen(
                     usage = CatalogUsage(proxyNodes, proxyGroups, settings.rules, settings.routingTemplates),
                     nodes = proxyNodes,
                     groups = proxyGroups,
@@ -1035,12 +1122,14 @@ private fun DualRouteApp(
                         if (restartBanner.pending) scope.launch { snackbarHostState.showSnackbar("请先应用待生效的修改再测速") }
                         else {
                             DualRouteVpnService.probeProxies(context)
-                            scope.launch { snackbarHostState.showSnackbar("已触发代理节点健康探测") }
+                            scope.launch { snackbarHostState.showSnackbar("已开始测速，结果仅供参考") }
                         }
                     },
                 )
                 3 -> LogsScreen(uidToLabel = uidToLabel)
-                4 -> SettingsScreen(
+                4 -> if (locked) {
+                    LockedSettings(settings, onLockClick)
+                } else SettingsScreen(
                     onProbeOptions = { url, minutes -> scope.launch {
                         policyStore.setProbeOptions(url, minutes)
                         onConfigChanged("代理检测设置已更新")
@@ -1083,6 +1172,12 @@ private fun DualRouteApp(
                             snackbarHostState.showSnackbar("Wi-Fi 直连 DNS 已保存：${formatWifiDnsLabel(mode, customRaw)}")
                         }
                     },
+                    onToggleProxyIpv6 = { enabled ->
+                        scope.launch {
+                            policyStore.setProxyIpv6Enabled(enabled)
+                            onConfigChanged("代理 IPv6 设置已修改")
+                        }
+                    },
                     onSelectProxyDns = { mode, customRaw ->
                         scope.launch {
                             policyStore.setProxyDns(mode, customRaw)
@@ -1101,7 +1196,7 @@ private fun DualRouteApp(
                         scope.launch { policyStore.setShowSystemApps(enabled) }
                     },
                     backupControls = {
-                        BackupControls(nodeStore, onConfigChanged) { snackbarHostState.showSnackbar(it) }
+                        BackupControls(backups)
                     },
                     onResetAll = {
                         scope.launch {
@@ -1149,6 +1244,7 @@ private fun DualRouteApp(
 }
 
 private data class HomeHeaderAndNetSlice(
+    val appliedDns: com.dualroute.app.vpn.AppliedDns? = null,
     val running: Boolean = false,
     val statusText: String = "未运行",
     val lastError: String? = null,
@@ -1171,6 +1267,7 @@ private data class HomeMetricsSlice(
 
 @Composable
 private fun HomeScreen(
+    canProbe: Boolean,
     settings: AppSettings,
     onToggle: (Boolean) -> Unit,
     onRequestLocationPerm: () -> Unit,
@@ -1189,13 +1286,21 @@ private fun HomeScreen(
                     statusText = it.statusText,
                     lastError = it.lastError,
                     networks = it.networks,
-                    nodeHealth = it.stats.nodeHealth,
+                    nodeHealth = it.stats.displayHealth(),
+                    appliedDns = it.appliedDns.takeIf { _ -> it.running },
                     demand = it.proxyDemand,
                     candidates = it.boundNodes,
                 )
             }
             .distinctUntilChanged()
     }.collectAsState(initial = HomeHeaderAndNetSlice())
+    val dnsSettings = state.appliedDns?.let {
+        settings.copy(
+            wifiDnsMode = it.wifiDnsMode, wifiCustomDns = it.wifiCustomDns,
+            cellularDnsMode = it.cellularDnsMode, cellularCustomDns = it.cellularCustomDns,
+            proxyDnsMode = it.proxyDnsMode, proxyCustomDns = it.proxyCustomDns,
+        )
+    } ?: settings
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1376,7 +1481,7 @@ private fun HomeScreen(
         // Card 1: Wi-Fi 状态（含可选 Wi-Fi 名称、网卡、实际 V4/V6、信号强度）
         item {
             val wifiInfo = state.networks.wifi
-            val wifiTitle = if (wifiInfo.wifiSsid.isNotBlank()) "Wi-Fi · ${wifiInfo.wifiSsid}" else "Wi-Fi"
+            val wifiTitle = wifiInfo.wifiSsid.ifBlank { "Wi-Fi" }
             PhysicalNetCard(
                 title = wifiTitle,
                 icon = Icons.Rounded.Wifi,
@@ -1384,8 +1489,8 @@ private fun HomeScreen(
                 extraTag = null,
                 showSsidAction = wifiInfo.handle != 0L && wifiInfo.wifiSsid.isBlank() && !hasLocPerm,
                 onRequestSsid = onRequestLocationPerm,
-                overrideDnsLabel = if (settings.wifiDnsMode != WifiDnsMode.ROUTER_AUTO) {
-                    formatWifiDnsLabel(settings.wifiDnsMode, settings.wifiCustomDns)
+                overrideDnsLabel = if (dnsSettings.wifiDnsMode != WifiDnsMode.ROUTER_AUTO) {
+                    formatWifiDnsLabel(dnsSettings.wifiDnsMode, dnsSettings.wifiCustomDns)
                 } else null,
             )
         }
@@ -1393,7 +1498,7 @@ private fun HomeScreen(
         item {
             val cellInfo = state.networks.cellular
             val carrier = cellInfo.carrierBadgeZh()
-            val cellTitle = if (carrier.isNotEmpty()) "移动数据 · $carrier" else "SIM / 移动数据"
+            val cellTitle = carrier.ifBlank { "移动数据" }
             PhysicalNetCard(
                 title = cellTitle,
                 icon = Icons.Rounded.SignalCellularAlt,
@@ -1402,8 +1507,8 @@ private fun HomeScreen(
                 extraTag = if (state.networks.cellularRequested) "双网保活" else null,
                 showSsidAction = false,
                 onRequestSsid = {},
-                overrideDnsLabel = if (settings.cellularDnsMode != CellularDnsMode.CARRIER_AUTO) {
-                    formatCellularDnsLabel(settings.cellularDnsMode, settings.cellularCustomDns)
+                overrideDnsLabel = if (dnsSettings.cellularDnsMode != CellularDnsMode.CARRIER_AUTO) {
+                    formatCellularDnsLabel(dnsSettings.cellularDnsMode, dnsSettings.cellularCustomDns)
                 } else null,
             )
         }
@@ -1414,9 +1519,10 @@ private fun HomeScreen(
                 nodes = state.candidates,
                 nodeHealth = state.nodeHealth,
                 serviceRunning = state.running,
-                proxyDnsLabel = formatProxyDnsLabel(settings.proxyDnsMode, settings.proxyCustomDns),
-                onProbeProxies = { DualRouteVpnService.probeProxies(context) },
-                onClick = onGoNodes,
+                proxyDnsLabel = formatProxyDnsLabel(dnsSettings.proxyDnsMode, dnsSettings.proxyCustomDns),
+                canProbe = canProbe,
+                    onProbeProxies = { DualRouteVpnService.probeProxies(context) },
+                onOpenNodes = onGoNodes,
             )
         }
 
@@ -1531,6 +1637,32 @@ private fun MetricTile(
 }
 
 @Composable
+private fun LinkDetail(label: String, value: String, note: String = "", emphasize: Boolean = false) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            label, modifier = Modifier.widthIn(min = 32.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            buildAnnotatedString {
+                append(value)
+                if (note.isNotBlank()) {
+                    withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Normal)) {
+                        append("  ·  ")
+                        append(note)
+                    }
+                }
+            },
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (emphasize) FontWeight.SemiBold else FontWeight.Normal,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun PhysicalNetCard(
     title: String,
     icon: ImageVector,
@@ -1555,7 +1687,7 @@ private fun PhysicalNetCard(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = icon,
-                        contentDescription = null,
+                        contentDescription = if (isCellular) "移动数据" else "Wi-Fi",
                         tint = if (info.isReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                         modifier = Modifier.size(20.dp),
                     )
@@ -1564,7 +1696,7 @@ private fun PhysicalNetCard(
                         title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -1597,7 +1729,7 @@ private fun PhysicalNetCard(
                     if (sigText != null) {
                         SmallTag(sigText)
                     }
-                    SmallTag(info.interfaceName.ifEmpty { "-" })
+                    if (!isCellular && info.interfaceName.isNotBlank()) SmallTag(info.interfaceName)
                     if (info.effectiveHasV4) {
                         val v4Lbl = if (info.v4Reachable == true) "IPv4 ✓" else "IPv4"
                         AccentTag(v4Lbl, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
@@ -1624,56 +1756,20 @@ private fun PhysicalNetCard(
                     }
                 }
 
-                val localIp = listOf(info.localIpv4, info.localIpv6.takeIf { it.isNotBlank() }?.let { shortIpv6(it) })
-                    .filterNotNull()
-                    .filter { it.isNotBlank() }
-                    .joinToString(" / ")
-                val publicPart = when {
-                    info.probingPublicIp -> "公网 探测中..."
-                    info.publicIp.isNotBlank() -> buildString {
-                        append("公网 ").append(info.publicIp)
-                        if (info.publicRegion.isNotBlank()) append(" (${info.publicRegion})")
-                    }
-                    else -> ""
+                val localIp = listOf(info.localIpv4, shortIpv6(info.localIpv6))
+                    .filter { it.isNotBlank() }.joinToString("  /  ").ifEmpty { "获取中" }
+                val publicIp = when {
+                    info.probingPublicIp -> "探测中…"
+                    info.publicIp.isBlank() -> "待检测"
+                    else -> info.publicIp
                 }
-                if (publicPart.isNotEmpty() && info.localIpv6.isNotBlank()) {
-                    Text(
-                        text = publicPart,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = if (info.publicIp != "探测失败" && !info.probingPublicIp) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "本机 ${localIp.ifEmpty { "获取中" }}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    val ipSummary = buildString {
-                        append("本机 ").append(localIp.ifEmpty { "获取中" })
-                        if (publicPart.isNotEmpty()) append(" · ").append(publicPart)
-                    }
-                    Text(
-                        text = ipSummary,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (info.publicIp.isNotBlank() && info.publicIp != "探测失败") MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
+                val showRegion = !info.probingPublicIp && info.publicIp.isNotBlank() && info.publicIp != "探测失败"
                 val dnsText = overrideDnsLabel ?: info.dnsServers.take(2).joinToString(", ").ifEmpty { "自动回退" }
-                Text(
-                    text = "DNS：$dnsText",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    LinkDetail("公网", publicIp, if (showRegion) info.publicRegion else "", showRegion)
+                    LinkDetail("本机", localIp, if (isCellular) info.interfaceName else "")
+                    LinkDetail("DNS", dnsText)
+                }
             }
         }
     }
@@ -1696,22 +1792,91 @@ private fun AccentTag(text: String, container: Color, content: Color) {
 }
 
 @Composable
+private fun ProxyExitRow(node: BoundNodeLabel, health: ProxyHealthUi?, onOpenNodes: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val failed = health?.status == "UNHEALTHY" && !health.manualSample
+    val measured = health?.exitChecked == true
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClickLabel = "查看代理节点", onClick = onOpenNodes)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = if (node.wifi) colors.primaryContainer else colors.secondaryContainer,
+        ) {
+            Icon(
+                if (node.wifi) Icons.Rounded.Wifi else Icons.Rounded.SignalCellularAlt,
+                contentDescription = if (node.wifi) "Wi-Fi" else "移动数据",
+                modifier = Modifier.padding(8.dp).size(18.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    node.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                AccentTag(
+                    text = health?.let { if (it.manualFailed) liveHealthLabel(it) else healthLabel(it) } ?: "待测",
+                    container = when {
+                        failed -> colors.errorContainer
+                        health?.status == "HEALTHY" -> colors.primaryContainer
+                        else -> colors.surfaceContainerHighest
+                    },
+                    content = when {
+                        failed -> colors.onErrorContainer
+                        health?.status == "HEALTHY" -> colors.onPrimaryContainer
+                        else -> colors.onSurfaceVariant
+                    },
+                )
+            }
+            if (health?.manualFailed == true) {
+                Text("上次测速失败", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            val addresses = buildList {
+                if (measured) {
+                    if (health.exitIpv4.isNotBlank()) add("IPv4  " + health.exitIpv4)
+                    if (health.exitIpv6.isNotBlank()) add("IPv6  " + shortIpv6(health.exitIpv6))
+                }
+            }
+            if (addresses.isEmpty()) {
+                Text(
+                    if (measured || failed) "暂未获取出口 IP" else "出口 IP 待检测",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                )
+            } else {
+                addresses.forEachIndexed { index, address ->
+                    val loc = health?.exitLoc.orEmpty()
+                    Text(
+                        (if (failed) "上次 " else "") + address + if (index == 0 && loc.isNotBlank()) " · $loc" else "",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ProxyStatusCard(
     proxyEnabled: Boolean,
     nodes: List<BoundNodeLabel>,
     nodeHealth: Map<String, ProxyHealthUi>,
     serviceRunning: Boolean,
     proxyDnsLabel: String,
+    canProbe: Boolean,
     onProbeProxies: () -> Unit,
-    onClick: () -> Unit,
+    onOpenNodes: () -> Unit,
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -1730,7 +1895,7 @@ private fun ProxyStatusCard(
                     val hdr = buildString {
                         append("代理出站")
                         if (proxyEnabled) {
-                            append(" · ${nodes.size} 个绑定节点")
+                            append(" · ${remember(nodes) { nodes.distinctBy { it.nodeId }.size }} 个节点")
                         }
                     }
                     Text(
@@ -1762,49 +1927,20 @@ private fun ProxyStatusCard(
             }
 
             if (proxyEnabled && nodes.isNotEmpty()) {
-                val primaryNode = nodes.first()
-                val h = nodeHealth[primaryNode.healthKey]
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                ) {
-                    SmallTag("节点 · ${primaryNode.name}")
-                    if (h != null) {
-                        val isBad = h.status == "UNHEALTHY"
-                        AccentTag(
-                            text = healthLabel(h),
-                            container = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-                            content = if (isBad) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        if (h.exitChecked) {
-                            if (h.hasV4) AccentTag("IPv4 ✓", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                            if (h.hasV6) AccentTag("IPv6 ✓", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
-                    } else {
-                        SmallTag("待测连通")
+                var expanded by remember(nodes) { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth().animateContentSize(tween(180))) {
+                    val visibleRows = if (expanded) nodes else nodes.take(2)
+                    visibleRows.forEachIndexed { index, node ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 44.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                        ProxyExitRow(node, nodeHealth[node.healthKey], onOpenNodes)
                     }
                 }
-
-                if (h != null && h.exitChecked) {
-                    val exitIpStr = buildString {
-                        val ip = h.exitIpv4.ifBlank { h.exitIpv6 }
-                        append("出口 IP：").append(ip)
-                        if (h.exitLoc.isNotBlank()) append(" (${h.exitLoc})")
-                        if (h.exitIpv4.isNotBlank() && h.exitIpv6.isNotBlank()) {
-                            append(" · V6 ").append(shortIpv6(h.exitIpv6))
-                        }
+                if (nodes.size > 2) {
+                    TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (expanded) "收起" else "展开其余 ${nodes.size - 2} 条出站")
                     }
-                    Text(
-                        text = exitIpStr,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             } else {
                 Text(
                     when {
@@ -1830,7 +1966,7 @@ private fun ProxyStatusCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (proxyEnabled && serviceRunning && nodes.isNotEmpty()) {
+                if (canProbe && proxyEnabled && serviceRunning && nodes.isNotEmpty()) {
                     Text(
                         text = "全部测速",
                         style = MaterialTheme.typography.labelMedium,
@@ -1864,7 +2000,7 @@ private fun formatSignalBadge(dbm: Int?, level: Int?, isCellular: Boolean): Stri
                 else -> "弱"
             }
         }
-        return "信号 $dbm dBm ($grade)"
+        return "$dbm dBm · $grade"
     }
     if (level != null && level in 0..4) {
         val grade = when (level) {
@@ -1873,7 +2009,7 @@ private fun formatSignalBadge(dbm: Int?, level: Int?, isCellular: Boolean): Stri
             2 -> "一般"
             else -> "弱"
         }
-        return "信号 $level/4格 ($grade)"
+        return "$level/4 格 · $grade"
     }
     return null
 }
@@ -1899,6 +2035,9 @@ private fun SmallTag(text: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppsScreen(
+    uidPeers: Map<String, List<String>>,
+    locked: Boolean,
+    onUnlock: () -> Unit,
     apps: List<InstalledAppItem>,
     proxyNodes: List<ProxyNodeConfig>,
     proxyGroups: List<ProxyGroupConfig>,
@@ -1906,7 +2045,7 @@ private fun AppsScreen(
     probeMinutes: Int,
     refreshingApps: Boolean,
     onRefreshApps: () -> Unit,
-    onSaveRule: suspend (String, AppRoutingRule) -> Unit,
+    onSaveRule: suspend (String, RoutingPolicyPatch) -> Unit,
     onApplyBatchPatch: suspend (Set<String>, RoutingPolicyPatch) -> Unit,
     onSaveTemplate: suspend (String?, String, AppRoutingRule) -> Unit,
     onDeleteTemplate: suspend (String) -> Unit,
@@ -1914,6 +2053,7 @@ private fun AppsScreen(
     var query by remember { mutableStateOf("") }
     var category by remember { mutableStateOf(AppCategory.ALL) }
     var subfilter by remember { mutableStateOf<AppNetworkPolicy?>(null) }
+    var sharedPackage by remember { mutableStateOf<String?>(null) }
     var editingApp by remember { mutableStateOf<InstalledAppItem?>(null) }
     var batchMode by remember { mutableStateOf(false) }
     var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1932,6 +2072,20 @@ private fun AppsScreen(
     val referenceNames = remember(proxyNodes, proxyGroups) {
         proxyNodes.associate { it.id to it.name } + proxyGroups.associate { it.refId to it.name }
     }
+    val context = LocalContext.current
+    val displayPrefs = remember(context) { context.getSharedPreferences("policy_display", 0) }
+    var mode by remember { mutableStateOf(AppListMode.entries.firstOrNull {
+        it.name == displayPrefs.getString("mode", null)
+    } ?: AppListMode.FULL) }
+    val folds = remember(mode, category, subfilter, query) { mutableStateMapOf<AppRoutingRule, Boolean>() }
+    LaunchedEffect(locked) {
+        if (locked) {
+            selectedPkgs = emptySet()
+            batchMode = false
+            templateSelection = emptySet()
+            batchEditorSelection = emptySet()
+        }
+    }
     val filtered = remember(apps, query, category, subfilter) {
         val term = query.trim()
         apps.filter { app ->
@@ -1943,6 +2097,7 @@ private fun AppsScreen(
             matchFilter && matchQuery
         }
     }
+    val sections = remember(filtered, mode) { groupApps(filtered, mode) }
     val visibleIds = remember(filtered) { filtered.mapTo(HashSet()) { it.packageName } }
     val hiddenSelection = selectedPkgs.count { it !in visibleIds }
 
@@ -1957,7 +2112,7 @@ private fun AppsScreen(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
-            IconButton(onClick = { if (batchMode) finishBatch() else batchMode = true }) {
+            IconButton(enabled = !locked, onClick = { if (batchMode) finishBatch() else batchMode = true }) {
                 Icon(Icons.Rounded.Checklist,
                     contentDescription = if (batchMode) "退出批量选择" else "批量选择",
                     tint = if (batchMode) colors.primary else colors.onSurfaceVariant)
@@ -2035,6 +2190,11 @@ private fun AppsScreen(
             category = category,
             subfilter = subfilter,
             resultCount = filtered.size,
+            mode = mode,
+            onMode = {
+                mode = it
+                if (!locked) displayPrefs.edit().putString("mode", it.name).apply()
+            },
             onCategorySelected = {
                 category = it
                 subfilter = null
@@ -2056,57 +2216,104 @@ private fun AppsScreen(
                     })
                 },
             ) {
-                items(filtered, key = { it.packageName }) { app ->
-                    val checked = app.packageName in selectedPkgs
-                    val toggleSelection = {
-                        selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+                sections.forEach { (group, members) ->
+                    if (group != null) {
+                        val expanded = folds[group] ?: (query.isNotBlank() || sections.size == 1 || members.size <= 5)
+                        item(key = "section:" + members.first().packageName) {
+                            val ids = remember(members) { members.mapTo(hashSetOf()) { it.packageName } }
+                            val hints = remember(members, probeMinutes) {
+                                members.map { groupHint(it.rule, probeMinutes) }.distinct()
+                            }
+                            val hint = if (hints.size > 1) "回退设置不同" else hints.firstOrNull()
+                            val detail = listOfNotNull("${members.size} 个应用", hint).joinToString(" · ")
+                            AppSectionHeader(group, referenceNames, expanded, detail, locked,
+                                selectedPkgs.containsAll(ids), toggle = { folds[group] = !expanded },
+                                select = {
+                                    if (!locked) {
+                                        selectedPkgs = selectSection(selectedPkgs, ids)
+                                        batchMode = selectedPkgs.isNotEmpty()
+                                    }
+                                })
+                        }
+                        if (!expanded) return@forEach
                     }
-                    val summary = remember(app.rule, referenceNames) {
-                        summarizeAppPolicy(app.rule, true, referenceNames)
+                    itemsIndexed(members, key = { _, app -> app.packageName }) { index, app ->
+                        val checked = app.packageName in selectedPkgs
+                        val toggleSelection = {
+                            selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+                        }
+                        val summary = remember(app.rule, referenceNames) {
+                            summarizeAppPolicy(app.rule, true, referenceNames)
+                        }
+                        val last = index == members.lastIndex
+                        val card = if (group == null) Modifier else Modifier.padding(horizontal = 12.dp)
+                            .then(if (last) Modifier.clip(RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp)) else Modifier)
+                            .background(colors.surfaceContainerLow)
+                        Column(Modifier.animateItem().then(card)) {
+                            ListItem(
+                                headlineContent = {
+                                    Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                supportingContent = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            app.packageName, style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (app.sharedCount > 1) SharedUidChip(app) {
+                                            sharedPackage = app.packageName
+                                        }
+                                        if (group == null) PolicyPills(app.policy, summary)
+                                        if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
+                                    }
+                                },
+                                leadingContent = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (batchMode) Checkbox(checked = checked, onCheckedChange = { toggleSelection() })
+                                        InstalledAppIcon(packageName = app.packageName, label = app.label, size = 40.dp)
+                                    }
+                                },
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                modifier = Modifier.clickable {
+                                    when {
+                                        locked || !batchMode -> editingApp = app
+                                        checked -> batchEditorSelection = selectedPkgs
+                                        else -> toggleSelection()
+                                    }
+                                },
+                            )
+                            if (!last) HorizontalDivider(
+                                modifier = Modifier.padding(start = if (batchMode) 120.dp else 72.dp, end = 16.dp),
+                                color = colors.outlineVariant.copy(alpha = 0.55f),
+                            )
+                        }
                     }
-                    ListItem(
-                        headlineContent = {
-                            Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        },
-                        supportingContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    app.packageName, style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                )
-                                if (app.sharedCount > 1) Text(
-                                    if (app.sharedConflict) "共享 UID 策略冲突 · 暂时阻断" else "${app.sharedCount} 个应用共享 UID",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (app.sharedConflict) colors.error else colors.onSurfaceVariant,
-                                )
-                                PolicyPills(app.policy, summary)
-                                if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
-                            }
-                        },
-                        leadingContent = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (batchMode) Checkbox(checked = checked, onCheckedChange = { toggleSelection() })
-                                InstalledAppIcon(packageName = app.packageName, label = app.label, size = 40.dp)
-                            }
-                        },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        modifier = Modifier.clickable {
-                            when {
-                                !batchMode -> editingApp = app
-                                checked -> batchEditorSelection = selectedPkgs
-                                else -> toggleSelection()
-                            }
-                        },
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = if (batchMode) 112.dp else 72.dp, end = 16.dp),
-                        color = colors.outlineVariant,
-                    )
                 }
             }
         }
     }
 
+    sharedPackage?.let { pkg ->
+        val current = apps.firstOrNull { it.packageName == pkg }
+        val group = uidPeers[pkg].orEmpty()
+        if (current != null && group.size > 1) {
+            SharedUidSheet(current, group) { sharedPackage = null }
+        } else {
+            LaunchedEffect(pkg) { sharedPackage = null }
+        }
+    }
+
+    if (locked) {
+        editingApp?.let { app ->
+            LockedRules(app.label, listOf(app.packageName to app.rule), referenceNames, probeMinutes, false, onUnlock) { editingApp = null }
+        }
+        if (managingTemplates) {
+            LockedRules("策略模板", routingTemplates.map { it.name to it.rule }, referenceNames, probeMinutes, true, onUnlock) {
+                managingTemplates = false
+            }
+        }
+        return
+    }
     editingApp?.let { app ->
         RoutingRuleEditor(
             probeMinutes = probeMinutes,
@@ -2118,7 +2325,7 @@ private fun AppsScreen(
             groups = proxyGroups,
             onDismiss = { editingApp = null },
             onConfirm = { patch, _ ->
-                onSaveRule(app.packageName, checkNotNull(patch.asCompleteRule()))
+                onSaveRule(app.packageName, patch.forAppSave(app.sharedCount > 1))
                 editingApp = null
             },
         )
@@ -2152,6 +2359,7 @@ private fun AppsScreen(
     if (managingTemplates || templateSelection.isNotEmpty()) {
         val targets = templateSelection
         RoutingTemplatesSheet(
+            apps = apps,
             probeMinutes = probeMinutes,
             templates = routingTemplates,
             nodes = proxyNodes,
@@ -2461,6 +2669,7 @@ private fun SettingsScreen(
     onSelectAutoStartDelay: (Int) -> Unit,
     onToggleLanBypass: (Boolean) -> Unit,
     onSelectWifiDns: (WifiDnsMode, String) -> Unit,
+    onToggleProxyIpv6: (Boolean) -> Unit,
     onSelectProxyDns: (ProxyDnsMode, String) -> Unit,
     onSelectCellularDns: (CellularDnsMode, String) -> Unit,
     onToggleSystemApps: (Boolean) -> Unit,
@@ -2549,8 +2758,19 @@ private fun SettingsScreen(
                         icon = Icons.Rounded.Dns,
                         title = "代理远程 DNS",
                         value = formatProxyDnsLabel(settings.proxyDnsMode, settings.proxyCustomDns),
-                        note = "代理出站经代理隧道远端解析",
+                        note = if (!settings.proxyIpv6Enabled && settings.proxyDnsMode == ProxyDnsMode.CUSTOM &&
+                            parseCustomDnsServers(settings.proxyCustomDns).none { ':' !in it }
+                        ) "当前没有可用的 IPv4 DNS，请添加 IPv4 地址或开启代理 IPv6"
+                        else "经代理隧道远端解析",
                         onClick = { showProxyDnsDialog = true },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    SettingSwitchRow(
+                        title = "代理 IPv6",
+                        subtitle = "允许代理访问 IPv6 目标并解析 IPv6 地址。仅在节点支持时开启，不影响直连。",
+                        checked = settings.proxyIpv6Enabled,
+                        onCheckedChange = onToggleProxyIpv6,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -2822,6 +3042,7 @@ private fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text(
+                        "• miekg/dns — BSD 3-Clause\n" +
                         "• Google gVisor (netstack) — Apache License 2.0\n" +
                             "• XTLS / Xray-core v26.3.27 — Mozilla Public License 2.0 (MPL-2.0，按 build tag 隔离编译)\n" +
                             "• Google Tink (tink-android) — Apache License 2.0\n" +

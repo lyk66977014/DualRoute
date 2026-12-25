@@ -269,6 +269,9 @@ class ProxyNodeStore internal constructor(
         block()
     }
 
+    private suspend fun <T> editLocked(block: suspend () -> T): T =
+        ConfigLock.editing { locked(block) }
+
     private suspend fun <T> replaceCatalogLocked(
         nodes: List<ProxyNodeConfig>, subs: List<SubscriptionConfig>, groups: List<ProxyGroupConfig>,
         commit: suspend (String) -> T,
@@ -306,8 +309,8 @@ class ProxyNodeStore internal constructor(
         result
     }
 
-    internal suspend fun exportPortable(password: CharArray): ByteArray = withContext(Dispatchers.IO) {
-        val plain = locked {
+    internal suspend fun exportPortable(password: CharArray? = null): ByteArray = withContext(Dispatchers.IO) {
+        val plain = editLocked {
             assertWritableLocked()
             val root = JSONObject(requireNotNull(policies).exportBackupJson(portable = true))
             root.put("nodes", JSONArray(encodeNodes(readNodesOrThrowLocked())))
@@ -316,21 +319,21 @@ class ProxyNodeStore internal constructor(
             validateBackup(root, true)
             root.toString().toByteArray()
         }
-        try { PortableBackup.seal(plain, password) } finally { plain.fill(0) }
+        try { if (password == null) PortableBackup.pack(plain) else PortableBackup.seal(plain, password) } finally { plain.fill(0) }
     }
 
-    internal suspend fun restorePortable(file: ByteArray, password: CharArray): BackupRestoreSummary =
+    internal suspend fun restorePortable(file: ByteArray, password: CharArray? = null, onCommitted: () -> Unit = {}): BackupRestoreSummary =
         withContext(Dispatchers.IO) {
             val plain = PortableBackup.open(file, password)
             val root = try { JSONObject(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
-            restoreRoot(root, true)
+            restoreRoot(root, true, onCommitted)
         }
 
     internal suspend fun restoreLegacy(text: String): BackupRestoreSummary = withContext(Dispatchers.IO) {
         restoreRoot(JSONObject(text.trim()), false)
     }
 
-    private suspend fun restoreRoot(root: JSONObject, full: Boolean): BackupRestoreSummary = locked {
+    private suspend fun restoreRoot(root: JSONObject, full: Boolean, onCommitted: () -> Unit = {}): BackupRestoreSummary = editLocked {
         val ps = requireNotNull(policies)
         validateBackup(root, full)
         require(if (full) root.getInt("schemaVersion") == 8 else root.optInt("schemaVersion", 1) in 1..7)
@@ -339,7 +342,7 @@ class ProxyNodeStore internal constructor(
         val groups = decodeGroups(rawGroups.toString())
         val subs = decodeSubs(rawSubs.toString())
         require(groups.size == rawGroups.length() && subs.size == rawSubs.length())
-        require(subs.all { it.url.startsWith("https://", true) || it.url.startsWith("http://", true) })
+        require(subs.all { validSubscriptionUrl(it.url) })
         val nodes = if (full) {
             val raw = root.getJSONArray("nodes")
             for (i in 0 until raw.length()) {
@@ -367,13 +370,18 @@ class ProxyNodeStore internal constructor(
         }
         val missing = (referenced - available).size +
             groups.flatMap { it.subscriptionIds }.toSet().minus(finalSubs.map { it.id }.toSet()).size
-        replaceCatalogLocked(finalNodes, finalSubs, finalGroups) { tx ->
-            ps.applyBackup(root, tx, full)
-        }.copy(unresolvedCount = missing, nodeCount = nodes?.size ?: 0)
+        // Publish restart state after the commit, even when the UI caller has gone away.
+        withContext(kotlinx.coroutines.NonCancellable) {
+            val result = replaceCatalogLocked(finalNodes, finalSubs, finalGroups) { tx ->
+                ps.applyBackup(root, tx, full)
+            }
+            onCommitted()
+            result.copy(unresolvedCount = missing, nodeCount = nodes?.size ?: 0)
+        }
     }
 
     internal suspend fun beginRefresh(sub: SubscriptionConfig): String = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             require(readSubsOrThrowLocked().any { it == sub }) { "订阅已变更，请重新选择" }
             java.util.UUID.randomUUID().toString().also { sharedState.refreshTickets[sub.id] = it }
@@ -550,7 +558,7 @@ class ProxyNodeStore internal constructor(
     }
 
     internal suspend fun ensureCandidateGroups(sets: List<List<String>>) = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val groups = readGroupsOrThrowLocked().toMutableList()
             val original = groups.size
@@ -575,7 +583,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun saveGroup(group: ProxyGroupConfig) = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val list = readGroupsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == group.id }
@@ -587,7 +595,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun deleteGroup(groupId: String) = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val groups = readGroupsOrThrowLocked().filterNot { it.id == groupId }
             val tickets = sharedState.refreshTickets.toMap()
@@ -599,7 +607,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun saveNode(node: ProxyNodeConfig) = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val list = readNodesOrThrowLocked().toMutableList()
             require(node.protocol.acceptsSecurity(node.security)) { "节点的安全设置不受支持" }
@@ -620,7 +628,7 @@ class ProxyNodeStore internal constructor(
 
     suspend fun addNodesBatch(newNodes: List<ProxyNodeConfig>) = withContext(Dispatchers.IO) {
         if (newNodes.isEmpty()) return@withContext
-        locked {
+        editLocked {
             assertWritableLocked()
             val list = readNodesOrThrowLocked().toMutableList()
             require(newNodes.all { it.protocol.acceptsSecurity(it.security) })
@@ -633,7 +641,7 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun deleteNode(id: String) = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val nodes = readNodesOrThrowLocked()
             val subId = nodes.firstOrNull { it.id == id }?.subscriptionId.orEmpty()
@@ -642,7 +650,8 @@ class ProxyNodeStore internal constructor(
     }
 
     suspend fun saveSubscription(sub: SubscriptionConfig) = withContext(Dispatchers.IO) {
-        locked {
+        require(validSubscriptionUrl(sub.url)) { "订阅地址无效" }
+        editLocked {
             assertWritableLocked()
             val list = readSubsOrThrowLocked().toMutableList()
             val idx = list.indexOfFirst { it.id == sub.id }
@@ -664,7 +673,7 @@ class ProxyNodeStore internal constructor(
         newNodes: List<ProxyNodeConfig>,
         ticket: String? = null,
     ): List<String> = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val existing = readNodesOrThrowLocked()
             val subs = readSubsOrThrowLocked().toMutableList()
@@ -717,7 +726,7 @@ class ProxyNodeStore internal constructor(
      * Deletes subscription [subId] and all nodes imported from it. Returns IDs of deleted nodes.
      */
     suspend fun deleteSubscription(subId: String): List<String> = withContext(Dispatchers.IO) {
-        locked {
+        editLocked {
             assertWritableLocked()
             val subs = readSubsOrThrowLocked().filterNot { it.id == subId }
             val existing = readNodesOrThrowLocked()

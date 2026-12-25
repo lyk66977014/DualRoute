@@ -20,6 +20,12 @@ import com.dualroute.app.model.PhysicalNetworkInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.EmptyCoroutineContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
@@ -215,18 +221,21 @@ class NetworkTracker(
                     when (kind) {
                         "WIFI" -> if (wifiNet == network) {
                             lostHandle = h
+                            publicIpJobs.remove(kind)?.cancel()
                             wifiNet = null
                             wifiInfo = PhysicalNetworkInfo()
                             wifiStabilizeJob?.cancel()
                         }
                         "CELLULAR" -> if (cellNet == network) {
                             lostHandle = h
+                            publicIpJobs.remove(kind)?.cancel()
                             cellNet = null
                             cellInfo = PhysicalNetworkInfo()
                             cellStabilizeJob?.cancel()
                         }
                         "OTHER" -> if (otherNet == network) {
                             lostHandle = h
+                            publicIpJobs.remove(kind)?.cancel()
                             otherNet = null
                             otherInfo = PhysicalNetworkInfo()
                         }
@@ -325,6 +334,16 @@ class NetworkTracker(
 
         var becameReady = false
         synchronized(lock) {
+            if (!started) return
+            val oldHandle = when (kind) {
+                "WIFI" -> wifiInfo.handle
+                "CELLULAR" -> cellInfo.handle
+                else -> otherInfo.handle
+            }
+            if (oldHandle != handle) {
+                publicIpJobs.remove(kind)?.cancel()
+                probeJobs.remove(oldHandle)?.cancel()
+            }
             when (kind) {
                 "WIFI" -> {
                     val wasReady = wifiInfo.isReady
@@ -350,6 +369,7 @@ class NetworkTracker(
                 probeJobs[handle] = scope.launch(Dispatchers.IO) {
                     val ok = runBoundHttp204Probe(network)
                     synchronized(lock) {
+                        if (!started || !isActive || probeJobs[handle] !== coroutineContext[Job]) return@launch
                         probeJobs.remove(handle)
                         if (ok) probePassed[handle] = true
                     }
@@ -389,27 +409,25 @@ class NetworkTracker(
         }
     }
 
-    private fun runBoundHttp204Probe(network: Network): Boolean {
+    private suspend fun runBoundHttp204Probe(network: Network): Boolean {
         for (urlStr in PROBE_URLS) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = network.openConnection(URL(urlStr)) as HttpURLConnection
-                conn.connectTimeout = 3000
-                conn.readTimeout = 3000
+            val ok = boundRequest(network, urlStr, 3000) { conn ->
                 conn.instanceFollowRedirects = false
-                conn.useCaches = false
-                val code = conn.responseCode
-                if (code == 204 || code in 200..299) {
-                    Log.i(TAG, "Bound HTTP 204 probe succeeded via $urlStr on handle=${network.networkHandle}")
-                    return true
-                }
-            } catch (_: Exception) {
-                // try next URL
-            } finally {
-                conn?.disconnect()
+                conn.responseCode in 200..299
             }
+            if (ok == true) return true
         }
         return false
+    }
+
+    private suspend fun <T> boundRequest(
+        network: Network, url: String, timeout: Int, read: (HttpURLConnection) -> T,
+    ): T? = cancellableProbe({ network.openConnection(URL(url)) as HttpURLConnection }) { conn ->
+        conn.connectTimeout = timeout
+        conn.readTimeout = timeout
+        conn.useCaches = false
+        conn.setRequestProperty("Connection", "close")
+        read(conn)
     }
 
     @Volatile
@@ -582,13 +600,15 @@ class NetworkTracker(
         for ((kind, net) in targets) {
             val handle = net.networkHandle
             synchronized(lock) {
-                if (publicIpJobs[kind]?.isActive == true) return@synchronized
+                val live = if (kind == "WIFI") wifiInfo else cellInfo
+                if (!started || !live.isReady || live.handle != handle || publicIpJobs[kind]?.isActive == true) return@synchronized
                 if (kind == "WIFI") wifiInfo = wifiInfo.copy(probingPublicIp = true)
                 if (kind == "CELLULAR") cellInfo = cellInfo.copy(probingPublicIp = true)
                 publicIpJobs[kind] = scope.launch(Dispatchers.IO) {
                     val res = fetchDualStackExitOnNetwork(net)
                     val displayIp = res.publicIpv4.ifBlank { res.publicIpv6 }.ifBlank { "探测失败" }
                     synchronized(lock) {
+                        if (!started || !isActive || publicIpJobs[kind] !== coroutineContext[Job]) return@launch
                         publicIpJobs.remove(kind)
                         if (kind == "WIFI" && wifiInfo.handle == handle) {
                             wifiInfo = wifiInfo.copy(
@@ -617,22 +637,14 @@ class NetworkTracker(
         publishSnapshot()
     }
 
-    private fun fetchDualStackExitOnNetwork(network: Network): ExitProbeResult {
+    private suspend fun fetchDualStackExitOnNetwork(network: Network): ExitProbeResult {
         var ipv4 = ""
         var region = ""
         var v4Ok = false
         var ipv6 = ""
         var v6Ok = false
 
-        // 1. IPv4 connectivity + region (ip-api.com -> Cloudflare 1.1.1.1 trace -> api4.ipify.org)
-        var conn: HttpURLConnection? = null
-        try {
-            conn = network.openConnection(
-                URL("http://ip-api.com/json/?fields=status,query,countryCode,city&lang=zh-CN")
-            ) as HttpURLConnection
-            conn.connectTimeout = 3500
-            conn.readTimeout = 3500
-            conn.useCaches = false
+        boundRequest(network, "http://ip-api.com/json/?fields=status,query,countryCode,city&lang=zh-CN", 3500) { conn ->
             if (conn.responseCode in 200..299) {
                 val obj = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
                 if (obj.optString("status") == "success") {
@@ -646,10 +658,6 @@ class NetworkTracker(
                     }
                 }
             }
-        } catch (e: Exception) {
-            Log.d(TAG, "ip-api probe failed on handle=${network.networkHandle}: ${e.message}")
-        } finally {
-            conn?.disconnect()
         }
 
         if (!v4Ok) {
@@ -678,14 +686,9 @@ class NetworkTracker(
         )
     }
 
-    private fun fetchCloudflareTrace(network: Network, urlStr: String): Pair<String, String>? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = network.openConnection(URL(urlStr)) as HttpURLConnection
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.useCaches = false
-            if (conn.responseCode !in 200..299) return null
+    private suspend fun fetchCloudflareTrace(network: Network, urlStr: String): Pair<String, String>? =
+        boundRequest(network, urlStr, 3000) { conn ->
+            if (conn.responseCode !in 200..299) return@boundRequest null
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             var ip = ""
             var loc = ""
@@ -695,12 +698,7 @@ class NetworkTracker(
                 else if (t.startsWith("loc=")) loc = t.removePrefix("loc=").trim()
             }
             if (ip.isNotBlank()) ip to loc else null
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
         }
-    }
 
     private fun extractLocalIpv4(lp: LinkProperties?): String {
         if (lp == null) return ""
@@ -737,4 +735,37 @@ class NetworkTracker(
         if (lp == null) return false
         return lp.linkAddresses.any { isTrueGlobalIpv6(it.address) }
     }
+}
+
+// Call on IO. A cancellation can arrive while a blocking response read is in progress.
+// Never block the cancelling thread (it may hold the network tracker lock).
+internal suspend fun <T> cancellableProbe(
+    open: () -> HttpURLConnection, read: (HttpURLConnection) -> T,
+): T? {
+    currentCoroutineContext().ensureActive()
+    val result = suspendCancellableCoroutine<T?> { continuation ->
+        val conn = try {
+            open()
+        } catch (_: Exception) {
+            continuation.resumeWith(Result.success(null))
+            return@suspendCancellableCoroutine
+        }
+        val closed = AtomicBoolean()
+        fun close() {
+            if (closed.compareAndSet(false, true)) runCatching { conn.disconnect() }
+        }
+        continuation.invokeOnCancellation {
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) { close() }
+        }
+        val value = try {
+            if (continuation.isActive) read(conn) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            close()
+        }
+        continuation.resumeWith(Result.success(value))
+    }
+    currentCoroutineContext().ensureActive()
+    return result
 }

@@ -74,8 +74,7 @@ internal fun validateBackup(root: JSONObject, full: Boolean) {
         if (group.has("aliasRegex")) require(group.get("aliasRegex") is String)
     }
     section("subscriptions") {
-        val uri = java.net.URI(it.text("url"))
-        require(uri.scheme?.lowercase() in setOf("http","https") && !uri.host.isNullOrBlank())
+        require(validSubscriptionUrl(it.text("url")))
     }
     if (full) section("nodes") {
         require(!it.text("id").startsWith(PROXY_GROUP_REF_PREFIX))
@@ -95,5 +94,23 @@ internal fun validateBackup(root: JSONObject, full: Boolean) {
     if (root.has("autoStartDelaySec")) require(root.integer("autoStartDelaySec") in PolicyStore.AUTO_START_DELAY_OPTIONS_SEC)
     if (full || root.has("wifiDnsMode")) require(WifiDnsMode.entries.any { it.key == root.text("wifiDnsMode") })
     if (full || root.has("cellularDnsMode")) require(CellularDnsMode.entries.any { it.key == root.text("cellularDnsMode") })
+    for (network in listOf("wifi", "cellular", "proxy")) {
+        val key = network + "CustomDns"
+        if (root.has(key)) require(root.get(key) is String) { "自定义 DNS 必须是文本" }
+        if (full && root.optString(network + "DnsMode") == "custom") {
+            require(parseCustomDnsServers(root.text(key)).isNotEmpty()) { "缺少有效的自定义 DNS 地址" }
+        }
+    }
+    if (full) root.flag("proxyIpv6Enabled")
     if (full || root.has("proxyDnsMode")) require(ProxyDnsMode.entries.any { it.key == root.text("proxyDnsMode") })
+}
+
+// Legacy tokens may contain spaces or pipes. Validate authority without rewriting the token.
+internal fun validSubscriptionUrl(raw: String): Boolean {
+    if (raw.any { it.isISOControl() } || raw != raw.trim()) return false
+    return runCatching {
+        val uri = java.net.URI(raw.substringBefore('?').substringBefore('#'))
+        uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+            (uri.port == -1 || uri.port in 1..65535)
+    }.getOrDefault(false)
 }

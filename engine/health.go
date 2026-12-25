@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,8 @@ type ProxyHealthSnapshot struct {
 }
 
 type healthEntry struct {
+	// Cleared on the first observed failure. A fresh token prevents reuse after recovery.
+	dnsStamp *byte
 	// This path cannot be probed until the peer's address family returns.
 	familyDown                            bool
 	paused                                *pendingRecovery
@@ -142,7 +145,16 @@ func fetchCloudflareTraceViaOutbound(ctx context.Context, phys PhysicalDialer, o
 	return ip, loc, true
 }
 
-func probeProxyDualStackExit(ctx context.Context, phys PhysicalDialer, ob Outbound) proxyExitInfo {
+func ipv6ProbeAddress(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && strings.Contains(u.Hostname(), ":")
+}
+
+func probeProxyExit(ctx context.Context, phys PhysicalDialer, ob Outbound, ipv4Only bool) proxyExitInfo {
+	if ipv4Only {
+		ip, loc, ok := fetchCloudflareTraceViaOutbound(ctx, phys, ob, false)
+		return proxyExitInfo{exitIPv4: ip, exitLoc: loc, hasV4: ok}
+	}
 	var res proxyExitInfo
 	var loc4, loc6 string
 	var wg sync.WaitGroup
@@ -175,21 +187,24 @@ func probeProxyDualStackExit(ctx context.Context, phys PhysicalDialer, ob Outbou
 }
 
 type PathHealthMonitor struct {
-	notify            func(PathHealthKey, *healthEntry, bool)
-	pending           map[PathHealthKey]*scheduledRecovery
-	timer             *time.Timer
-	wakeup            time.Time
-	busy              int
-	groups            map[PathHealthKey][]*groupDemand
-	recoverySlots     chan struct{}
-	mu                sync.Mutex
-	entries           map[PathHealthKey]*healthEntry
-	fallbackWait      time.Duration
-	failWindow        time.Duration
-	stabilizeDuration time.Duration
-	backoffSteps      []int
-	onBecameUnhealthy func(kind NetKind, nodeID string)
-	onRecovered       func(kind NetKind, nodeID string)
+	measurementOnly     bool
+	proxyIPv4Only       bool
+	probeAddressBlocked bool
+	notify              func(PathHealthKey, *healthEntry, bool)
+	pending             map[PathHealthKey]*scheduledRecovery
+	timer               *time.Timer
+	wakeup              time.Time
+	busy                int
+	groups              map[PathHealthKey][]*groupDemand
+	recoverySlots       chan struct{}
+	mu                  sync.Mutex
+	entries             map[PathHealthKey]*healthEntry
+	fallbackWait        time.Duration
+	failWindow          time.Duration
+	stabilizeDuration   time.Duration
+	backoffSteps        []int
+	onBecameUnhealthy   func(kind NetKind, nodeID string)
+	onRecovered         func(kind NetKind, nodeID string)
 }
 
 func NewPathHealthMonitor(
@@ -245,7 +260,7 @@ func (m *PathHealthMonitor) failure(k PathHealthKey, expected *healthEntry, phys
 	shouldProbe := false
 
 	m.mu.Lock()
-	if expected != nil && m.entries[k] != expected {
+	if m.probeAddressBlocked || (expected != nil && m.entries[k] != expected) {
 		m.mu.Unlock()
 		return
 	}
@@ -264,6 +279,7 @@ func (m *PathHealthMonitor) failure(k PathHealthKey, expected *healthEntry, phys
 	}
 	(*streak)++
 	*last = now
+	e.dnsStamp = nil
 	e.lastError = errMsg
 	if *streak >= 2 {
 		e.resetStreak = 0
@@ -311,6 +327,7 @@ func (m *PathHealthMonitor) runConfirmProbe(ctx context.Context,
 	} else {
 		e.failedSince = time.Now()
 		e.confirmedAt = e.failedSince
+		e.dnsStamp = nil
 		e.state = HealthUnhealthy
 		e.lastError = err.Error()
 		e.backoffSec = 0
@@ -339,6 +356,12 @@ func (m *PathHealthMonitor) changed(k PathHealthKey, e *healthEntry, healthy boo
 }
 
 func (m *PathHealthMonitor) recoveryProbe(ctx context.Context, ob Outbound, phys PhysicalDialer) error {
+	m.mu.Lock()
+	blocked := m.probeAddressBlocked
+	m.mu.Unlock()
+	if blocked {
+		return context.Canceled
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -393,6 +416,7 @@ func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey
 		return false
 	}
 	if e := m.entries[k]; e != nil {
+		e.dnsStamp = nil
 		e.state = HealthRecovering
 		e.latencyMs = time.Since(t0).Milliseconds()
 		e.lastError = ""
@@ -414,6 +438,7 @@ func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey
 			return false
 		}
 		if e := m.entries[k]; e != nil {
+			e.dnsStamp = nil
 			e.state = HealthUnhealthy
 		}
 		m.mu.Unlock()
@@ -428,6 +453,7 @@ func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey
 			return false
 		}
 		if e := m.entries[k]; e != nil {
+			e.dnsStamp = nil
 			e.state = HealthUnhealthy
 			e.confirmedAt = time.Now()
 			e.lastError = err2.Error()
@@ -489,6 +515,12 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 	k := PathHealthKey{Kind: kind, NodeID: nodeID}
 	m.mu.Lock()
 	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	ipv4Only := m.proxyIPv4Only
+	raw, _ := ctx.Value(scopedProbeURL{}).(string)
+	if m.probeAddressBlocked || (ipv4Only && ipv6ProbeAddress(raw)) {
 		m.mu.Unlock()
 		return
 	}
@@ -555,6 +587,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 			becameHealthy = true
 		}
 	} else {
+		e.dnsStamp = nil
 		e.state = HealthUnhealthy
 		if !reconfirm {
 			e.failedSince = time.Now()
@@ -567,7 +600,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 		if prevState != HealthUnhealthy {
 			becameUnhealthy = true
 		}
-		if startRecoveryOnFail {
+		if startRecoveryOnFail && !m.measurementOnly {
 			m.queueRecoveryLocked(k, e, ob, physProvider)
 		}
 	}
@@ -575,7 +608,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 
 	// For active/bound nodes that pass probe, also inspect true IPv4/IPv6 exit reachability & exit IP.
 	if err == nil && startRecoveryOnFail && immediate && ob != defaultDirectOutbound {
-		ex := probeProxyDualStackExit(ctx, phys, ob)
+		ex := probeProxyExit(ctx, phys, ob, ipv4Only)
 		if ex.hasV4 || ex.hasV6 {
 			m.mu.Lock()
 			if e2 := m.entries[k]; e2 == e && ctx.Err() == nil {

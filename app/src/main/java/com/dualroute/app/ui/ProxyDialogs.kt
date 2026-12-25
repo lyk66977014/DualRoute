@@ -149,9 +149,9 @@ internal fun NodesScreen(
     val context = LocalContext.current
     val runtimePair by remember {
         DualRouteVpnService.uiState
-            .map { it.running to it.stats.nodeHealth }
+            .map { Triple(it.running, it.stats.displayHealth(), it.stats.nodeHealth) }
             .distinctUntilChanged()
-    }.collectAsState(initial = false to emptyMap())
+    }.collectAsState(initial = Triple(false, emptyMap(), emptyMap()))
     val serviceRunning = runtimePair.first
     val nodeHealth = runtimePair.second
 
@@ -342,8 +342,8 @@ internal fun NodesScreen(
             }
         } else {
             items(groups, key = { "grp_${it.id}" }) { grp ->
-                val resolvedIds = remember(grp, nodes, nodeHealth) {
-                    resolveGroupNodeIds(grp, nodes, nodeHealth)
+                val resolvedIds = remember(grp, nodes, runtimePair.third) {
+                    resolveGroupNodeIds(grp, nodes, runtimePair.third)
                 }
                 val topNode = resolvedIds.firstOrNull()?.let { nodeById[it] }
                 val topH = topNode?.let { nodeHealth["WIFI:node:${it.id}"] ?: nodeHealth["CELLULAR:node:${it.id}"] }
@@ -738,7 +738,7 @@ internal fun NodesScreen(
                         if (wifiH != null || cellH != null) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 wifiH?.let {
-                                    val isBad = it.status == "UNHEALTHY"
+                                    val isBad = !it.manualSample && it.status == "UNHEALTHY"
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
@@ -753,7 +753,7 @@ internal fun NodesScreen(
                                     }
                                 }
                                 cellH?.let {
-                                    val isBad = it.status == "UNHEALTHY"
+                                    val isBad = !it.manualSample && it.status == "UNHEALTHY"
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
@@ -1028,7 +1028,7 @@ private fun SubscriptionManagerDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                val canSaveSub = subUrl.trim().startsWith("http", ignoreCase = true)
+                val canSaveSub = com.dualroute.app.data.validSubscriptionUrl(subUrl.trim())
                 if (editingSub != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
@@ -1746,6 +1746,9 @@ private fun ProxyNodeEditorDialog(
                             hy2Obfs = hy2Obfs.trim(),
                             hy2ObfsPassword = hy2ObfsPassword.trim(),
                             hy2Ports = hy2Ports.trim(),
+                                alpn = initial?.takeIf { it.protocol == protocol }?.alpn.orEmpty(),
+                                hy2UpMbps = initial?.takeIf { it.protocol == protocol }?.hy2UpMbps ?: 0,
+                                hy2DownMbps = initial?.takeIf { it.protocol == protocol }?.hy2DownMbps ?: 0,
                             subscriptionId = initial?.subscriptionId.orEmpty(),
                             subscriptionName = initial?.subscriptionName.orEmpty(),
                         )
@@ -2516,7 +2519,14 @@ private fun formatSubBytes(bytes: Long): String {
     else String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }
 
-fun healthLabel(h: ProxyHealthUi): String = when (h.status) {
+fun healthLabel(h: ProxyHealthUi): String = when {
+    h.manualFailed -> "正常 · 测速失败"
+    h.manualSample && h.status != "HEALTHY" -> "测速失败"
+    h.manualSample -> if (h.latencyMs > 0) "测速 ${h.latencyMs}ms" else "测速成功"
+    else -> liveHealthLabel(h)
+}
+
+internal fun liveHealthLabel(h: ProxyHealthUi): String = when (h.status) {
     "HEALTHY" -> if (h.latencyMs > 0) "正常 ${h.latencyMs}ms" else "正常"
     "DEGRADED" -> "检测中"
     "RECOVERING" -> "恢复稳态中"

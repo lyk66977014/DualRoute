@@ -125,7 +125,7 @@ func goProbeCatalog(payload *C.char) {
 
 //export goGetStatsJson
 func goGetStatsJson() *C.char {
-	return C.CString(globalRt.StatsJSON())
+	return C.CString(jniSafeJSON(globalRt.StatsJSON()))
 }
 
 func main() {}

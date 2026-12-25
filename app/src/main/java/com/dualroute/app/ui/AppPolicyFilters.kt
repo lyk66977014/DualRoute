@@ -43,6 +43,8 @@ internal fun AppPolicyFilters(
     category: AppCategory,
     subfilter: AppNetworkPolicy?,
     resultCount: Int,
+    mode: AppListMode,
+    onMode: (AppListMode) -> Unit,
     onCategorySelected: (AppCategory) -> Unit,
     onSubfilterSelected: (AppNetworkPolicy?) -> Unit,
 ) {
@@ -113,14 +115,7 @@ internal fun AppPolicyFilters(
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val availableWidth = maxWidth
             val countLabel: @Composable (Modifier) -> Unit = { modifier ->
-                Text(
-                    count,
-                    modifier = modifier.padding(vertical = 8.dp),
-                    style = typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                GroupModeMenu(count, mode, onMode, modifier)
             }
             val segmentControl: @Composable (Modifier) -> Unit = { modifier ->
                 if (segments.isNotEmpty()) {
@@ -129,7 +124,7 @@ internal fun AppPolicyFilters(
                     }
                 }
             }
-            if (segments.isEmpty() || textWidth(count, typography.bodyMedium) + 8.dp + segmentWidth <= availableWidth) {
+            if (segments.isEmpty() || maxOf(textWidth(count, typography.bodyMedium), textWidth(mode.title, typography.labelMedium) + 18.dp) + 8.dp + segmentWidth <= availableWidth) {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

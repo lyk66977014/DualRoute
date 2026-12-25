@@ -34,38 +34,27 @@ const (
 	dialTimeout                = 10 * time.Second
 	udpIdleTimeout             = 35 * time.Second
 	dnsTimeout                 = 5 * time.Second
-	uidCacheTTL                = 5 * time.Second
 )
 
 var (
 	nextTunStackID atomic.Uint64
 	tcpBufPool     = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
 	udpBufPool     = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
-	dnsBufPool     = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
+	dnsBufPool     = sync.Pool{New: func() any { b := make([]byte, 4097); return &b }}
 )
 
-type uidCacheKey struct {
-	proto   int
-	srcIP   string
-	srcPort int
-}
-
-type uidCacheEntry struct {
-	uid       int
-	expiresAt time.Time
-}
-
 type TunStack struct {
-	mu       sync.Mutex
-	stackID  uint64
-	tunFd    *os.File
-	ep       *channel.Endpoint
-	stk      *stack.Stack
-	router   *Router
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	uidMu    sync.Mutex
-	uidCache map[uidCacheKey]uidCacheEntry
+	dnsFlights  dnsFlights
+	dnsCache    proxyDNSCache
+	mu          sync.Mutex
+	stackID     uint64
+	tunFd       *os.File
+	ep          *channel.Endpoint
+	stk         *stack.Stack
+	router      *Router
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	ownerLookup func(int, string, int, string, int) int
 }
 
 func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
@@ -124,13 +113,12 @@ func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &TunStack{
-		stackID:  nextTunStackID.Add(1),
-		tunFd:    tunFile,
-		ep:       ep,
-		stk:      stk,
-		router:   router,
-		cancel:   cancel,
-		uidCache: make(map[uidCacheKey]uidCacheEntry, 128),
+		stackID: nextTunStackID.Add(1),
+		tunFd:   tunFile,
+		ep:      ep,
+		stk:     stk,
+		router:  router,
+		cancel:  cancel,
 	}
 
 	ts.installForwarders(ctx)
@@ -164,6 +152,8 @@ func (ts *TunStack) stopInternal(clearGlobalState bool) {
 		ts.router.running.Store(false)
 	}
 	ts.cancel()
+	ts.dnsFlights.stop()
+	ts.dnsCache.stop()
 	ts.cancel = nil
 	ts.router.CloseConnsForStack(ts.stackID)
 
@@ -246,35 +236,16 @@ func (ts *TunStack) writeTunLoop(ctx context.Context) {
 }
 
 func (ts *TunStack) lookupUid(proto int, srcIP string, srcPort int, dstIP string, dstPort int) int {
-	key := uidCacheKey{proto: proto, srcIP: srcIP, srcPort: srcPort}
-	now := time.Now()
-
-	if proto == syscall.IPPROTO_UDP {
-		ts.uidMu.Lock()
-		if entry, ok := ts.uidCache[key]; ok && now.Before(entry.expiresAt) {
-			ts.uidMu.Unlock()
-			return entry.uid
-		}
-		ts.uidMu.Unlock()
+	// Ask Android once per newly forwarded flow. Local UDP ports can be
+	// reused by another UID even before a short cache expires.
+	lookup := ts.ownerLookup
+	if lookup == nil {
+		lookup = resolveOwnerUid
 	}
-
-	uid := resolveOwnerUid(proto, srcIP, srcPort, dstIP, dstPort)
+	uid := lookup(proto, srcIP, srcPort, dstIP, dstPort)
 	if uid <= 0 {
 		time.Sleep(2 * time.Millisecond)
-		uid = resolveOwnerUid(proto, srcIP, srcPort, dstIP, dstPort)
-	}
-
-	if uid > 0 && proto == syscall.IPPROTO_UDP {
-		ts.uidMu.Lock()
-		if len(ts.uidCache) > 512 {
-			for k, v := range ts.uidCache {
-				if now.After(v.expiresAt) {
-					delete(ts.uidCache, k)
-				}
-			}
-		}
-		ts.uidCache[key] = uidCacheEntry{uid: uid, expiresAt: now.Add(uidCacheTTL)}
-		ts.uidMu.Unlock()
+		uid = lookup(proto, srcIP, srcPort, dstIP, dstPort)
 	}
 	return uid
 }
@@ -403,7 +374,10 @@ func (ts *TunStack) handleTCP(
 	ts.router.activeTcp.Add(1)
 	defer ts.router.activeTcp.Add(-1)
 	defer client.Close()
-
+	if dstPort == 53 && dec.DnsMode == DnsOverProxy {
+		ts.serveProxyDNSTCP(ctx, client, uid, policy, dec, dstIP)
+		return
+	}
 	dialTargetIP := dstIP
 	targetIsV6 := isV6
 	protoLabel := "TCP"
@@ -551,170 +525,11 @@ func (ts *TunStack) handleUDP(
 	defer ts.router.activeUdp.Add(-1)
 	defer client.Close()
 
+	if dstPort == 53 && dec.DnsServer != "" && (dec.DnsMode == DnsOverProxy || dec.DnsMode == DnsPhysicalDirect) {
+		ts.serveDatagrams(ctx, client, uid, policy, dec, dstIP)
+		return
+	}
 	phys := newAndroidPhysicalDialer(dec.Kind, dec.PhysNet)
-
-	// DNS-over-Proxy: send UDP/53 queries over TCP/53 through the selected proxy outbound
-	// and clamp TTL <= 30s so fallback transitions never get stuck on stale cached IPs.
-	if dstPort == 53 && dec.DnsMode == DnsOverProxy && dec.DnsServer != "" {
-		dnsTarget := net.JoinHostPort(dec.DnsServer, "53")
-		outbound, ok := ts.resolveOutboundForFlow("DNS", uid, policy, dec, dnsTarget)
-		if !ok {
-			return
-		}
-		if dec.Kind == KindWifi {
-			ts.router.dnsWifiCount.Add(1)
-		} else if dec.Kind == KindCellular {
-			ts.router.dnsCellCount.Add(1)
-		}
-		bp := dnsBufPool.Get().(*[]byte)
-		buf := *bp
-		_ = client.SetReadDeadline(time.Now().Add(dnsTimeout))
-		n, rerr := client.Read(buf)
-		if rerr != nil || n < 12 {
-			dnsBufPool.Put(bp)
-			return
-		}
-		dec.fallbackDemand.touch()
-		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
-		dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, ctx, uid, policy, dec, "DNS", dnsTarget)
-		if !dialOk {
-			dnsBufPool.Put(bp)
-			return
-		}
-		watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
-		defer watch.close()
-		resp, derr := exchangeDnsOverProxyTCPTracked(dialCtx, ts.router, ts.stackID, uid, policy, dec, outbound, phys, dec.DnsServer, buf[:n], nil)
-		ts.router.EndFlowDial(dialID)
-		dnsBufPool.Put(bp)
-		if derr != nil {
-			if errors.Is(derr, ErrDnsFlowStale) {
-				return
-			}
-			if !ts.router.decisionCurrent(uid, dec) {
-				ts.router.blockedFlows.Add(1)
-				ts.router.recordUidBlocked(uid)
-				ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_cancelled_in_flight")
-				return
-			}
-			if dec.NodeID != "" && isProxyTransportError(derr) {
-				watch.fail("dns_transport", false)
-			}
-			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "ERR", derr.Error())
-			return
-		}
-		if !ts.router.decisionCurrent(uid, dec) {
-			ts.router.blockedFlows.Add(1)
-			ts.router.recordUidBlocked(uid)
-			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_post_dial")
-			return
-		}
-		if dec.NodeID != "" {
-			watch.response()
-		}
-		dec.fallbackDemand.touch()
-		ts.router.AddBytesForUID(uid, dec.Kind, int64(len(resp)))
-		ts.router.RecordEvent("DNS", uid, policy, dnsTarget, dec.exitLabel(), dec.Reason+"_dns_tcp")
-		_, _ = client.Write(resp)
-		return
-	}
-
-	// Direct UDP/53 DNS fast path:
-	// 1) Suppress AAAA on IPv4-only physical links (or A on pure IPv6-only links) with instant empty NOERROR
-	//    so apps never stall trying to dial unreachable IP families.
-	// 2) Recompute targetIsV6 from dec.DnsServer so IPv6 TUN DNS queries (fd6e:6d65:7267::2)
-	//    seamlessly forward to IPv4 DNS servers on IPv4-only roaming SIMs.
-	if dstPort == 53 && dec.DnsMode == DnsPhysicalDirect && dec.DnsServer != "" {
-		dnsTarget := net.JoinHostPort(dec.DnsServer, "53")
-		outbound, ok := ts.resolveOutboundForFlow("DNS", uid, policy, dec, dnsTarget)
-		if !ok {
-			return
-		}
-		if dec.Kind == KindWifi {
-			ts.router.dnsWifiCount.Add(1)
-		} else if dec.Kind == KindCellular {
-			ts.router.dnsCellCount.Add(1)
-		}
-		bp := dnsBufPool.Get().(*[]byte)
-		defer dnsBufPool.Put(bp)
-		buf := *bp
-		_ = client.SetReadDeadline(time.Now().Add(dnsTimeout))
-		n, rerr := client.Read(buf)
-		if rerr != nil || n < 12 {
-			return
-		}
-		dec.fallbackDemand.touch()
-		ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
-
-		if !ts.router.decisionCurrent(uid, dec) {
-			ts.router.blockedFlows.Add(1)
-			ts.router.recordUidBlocked(uid)
-			ts.router.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale")
-			return
-		}
-
-		if qtype, ok := extractDnsFirstQType(buf[:n]); ok && shouldSuppressDirectDnsQType(dec.PhysNet, qtype) {
-			if emptyResp, ok := buildEmptyDnsNoError(buf[:n]); ok {
-				dec.fallbackDemand.touch()
-				ts.router.AddBytesForUID(uid, dec.Kind, int64(len(emptyResp)))
-				_, _ = client.Write(emptyResp)
-				return
-			}
-		}
-
-		dnsIP := net.ParseIP(dec.DnsServer)
-		if dnsIP == nil {
-			return
-		}
-		target := TargetAddr{
-			IP:   dnsIP,
-			Port: 53,
-			IsV6: dnsIP.To4() == nil,
-		}
-		targetAddr := target.AddrString()
-		dialCtx, dialID, dialOk := ts.router.beginStackDial(ts.stackID, ctx, uid, policy, dec, "DNS", targetAddr)
-		if !dialOk {
-			return
-		}
-		upstream, err := outbound.DialUDP(dialCtx, phys, target)
-		ts.router.EndFlowDial(dialID)
-		if err != nil {
-			if !ts.router.decisionCurrent(uid, dec) {
-				ts.router.blockedFlows.Add(1)
-				ts.router.recordUidBlocked(uid)
-				ts.router.RecordEvent("DNS", uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
-				return
-			}
-			ts.router.RecordEvent("DNS", uid, policy, targetAddr, "ERR", err.Error())
-			return
-		}
-		defer upstream.Close()
-
-		connID, tracked := ts.router.TrackConnIfCurrent(ts.stackID, uid, dec, policy, "DNS", targetAddr, pairCloser{client, upstream})
-		if !tracked {
-			return
-		}
-		defer ts.router.UntrackConn(connID)
-
-		ts.router.RecordEvent("DNS", uid, policy, targetAddr, dec.exitLabel(), dec.Reason)
-		_ = upstream.SetDeadline(time.Now().Add(dnsTimeout))
-		if !ts.router.decisionCurrent(uid, dec) {
-			return
-		}
-		if _, werr := upstream.Write(buf[:n]); werr != nil {
-			return
-		}
-		rn, rerr := upstream.Read(buf)
-		if rerr != nil || rn <= 0 {
-			return
-		}
-		if !ts.router.decisionCurrent(uid, dec) {
-			return
-		}
-		dec.fallbackDemand.touch()
-		ts.router.AddBytesForUID(uid, dec.Kind, int64(rn))
-		_, _ = client.Write(buf[:rn])
-		return
-	}
 
 	dialTargetIP := dstIP
 	targetIsV6 := isV6

@@ -29,7 +29,7 @@ class DualRouteTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val running = DualRouteVpnService.uiState.value.running
+        val running = DualRouteVpnService.runningForToggle()
         if (running) {
             DualRouteVpnService.stop(applicationContext)
         } else {

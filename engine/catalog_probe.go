@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"maps"
 	"sync"
+	"time"
 )
 
 // Only this batch owns unbound nodes. Never insert them in the routing table.
 type catalogProbe struct {
+	Manual   bool              `json:"manual"`
 	Epoch    int64             `json:"probeEpoch"`
 	Nodes    []ProxyNodeConfig `json:"proxyNodes"`
 	URL      string            `json:"probeUrl"`
@@ -21,6 +24,7 @@ func (r *Router) setProbeEpochLocked(epoch int64) {
 			r.probeCancel()
 			r.probeCancel = nil
 		}
+		r.manualResults = nil
 		r.probeEpoch = epoch
 	}
 }
@@ -55,8 +59,12 @@ func (m *PathHealthMonitor) pruneBindings(paths map[PathHealthKey]bool, active m
 			if e.recoverCancel != nil {
 				e.recoverCancel()
 			}
+			delete(m.pending, k)
 			delete(m.entries, k)
 		}
+	}
+	if len(m.pending) == 0 {
+		m.armLocked(time.Time{})
 	}
 }
 
@@ -74,6 +82,16 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 	r.probeCancel = cancel
 	ns, obs, configs := r.nets, r.outbounds, r.nodeConfigs
 	paths := boundPaths(r.rules)
+	monitor := r.health
+	if req.Manual {
+		monitor = NewPathHealthMonitor(nil, nil)
+		monitor.measurementOnly = true
+		r.health.mu.Lock()
+		monitor.proxyIPv4Only = r.health.proxyIPv4Only
+		monitor.probeAddressBlocked = r.health.probeAddressBlocked
+		r.health.mu.Unlock()
+	}
+
 	r.mu.Unlock()
 	defer cancel()
 	provider := func(k NetKind) (PhysicalDialer, bool) {
@@ -85,7 +103,25 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 	}
 	sem := make(chan struct{}, maxProxyProbeConcurrency)
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		wg.Wait()
+		if !req.Manual || ctx.Err() != nil {
+			return
+		}
+		results := monitor.Snapshots()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if ctx.Err() != nil || r.probeEpoch != req.Epoch {
+			return
+		}
+		// Publish an immutable snapshot. Neither health nor group ranking reads it.
+		prior := maps.Clone(r.manualResults)
+		if prior != nil {
+			maps.Copy(prior, results)
+			results = prior
+		}
+		r.manualResults = results
+	}()
 	for _, cfg := range req.Nodes {
 		if cfg.ID == "" || cfg.Host == "" || cfg.Port <= 0 || cfg.Port > 65535 {
 			continue
@@ -132,7 +168,7 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 					}
 					defer ob.Close()
 				}
-				r.health.probeContext(ctx, k, c.ID, factory(k, p), ob, provider, b, !req.Wifi && !req.Cellular)
+				monitor.probeContext(ctx, k, c.ID, factory(k, p), ob, provider, b, !req.Wifi && !req.Cellular)
 			}(cfg, kind, pn, bound)
 		}
 	}

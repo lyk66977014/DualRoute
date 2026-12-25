@@ -1,6 +1,17 @@
 package com.dualroute.app.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.ui.platform.LocalContext
+import com.dualroute.app.model.InstalledAppItem
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +57,7 @@ private data class TemplateDraft(val id: String?, val name: String, val rule: Ap
 internal fun RoutingTemplatesSheet(
     probeMinutes: Int,
     templates: List<RoutingPolicyTemplate>,
+    apps: List<InstalledAppItem>,
     nodes: List<ProxyNodeConfig>,
     groups: List<ProxyGroupConfig>,
     onDismiss: () -> Unit,
@@ -103,13 +115,36 @@ internal fun RoutingTemplatesSheet(
         return
     }
 
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("policy_display", 0) }
+    var pinned by remember { mutableStateOf(prefs.getStringSet("pinned", emptySet()).orEmpty().toSet()) }
+    fun updatePins(ids: Set<String>) {
+        pinned = ids.intersect(templates.map { it.id }.toSet())
+        prefs.edit().putStringSet("pinned", pinned).apply()
+    }
+    var query by remember { mutableStateOf("") }
+    var folded by remember(query) { mutableStateOf(emptySet<String>()) }
+    val sections = remember(templates, pinned, query) { templateSections(templates, pinned, query) }
+    val matches = remember(apps) { apps.filterNot { it.sharedConflict }.groupBy { it.rule.listKey() } }
+    var viewing by remember { mutableStateOf<String?>(null) }
+    templates.firstOrNull { it.id == viewing }?.let { current ->
+        val rows = matches[current.rule.listKey()].orEmpty()
+        AlertDialog(onDismissRequest = { viewing = null }, title = { Text("配置一致 · ${rows.size} 个应用") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(rows, key = { it.packageName }) { app ->
+                        ListItem(headlineContent = { Text(app.label) }, supportingContent = { Text(app.packageName) })
+                    }
+                }
+            }, confirmButton = { TextButton({ viewing = null }) { Text("关闭") } })
+    }
     val selected = templates.firstOrNull { it.id == selectedId }
     ModalBottomSheet(
         onDismissRequest = { if (!saving) onDismiss() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            Modifier.fillMaxWidth().imePadding()
                 .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -129,35 +164,69 @@ internal fun RoutingTemplatesSheet(
             if (templates.isEmpty()) {
                 Text(if (choosing) "还没有模板。请先在应用页的「策略模板」中创建。" else "还没有保存的策略模板。")
             }
-            templates.forEach { template ->
-                val patch = template.applicationPatch()
-                val invalid = patch.hasUnavailableReference(names.keys)
-                ListItem(
-                    headlineContent = { TemplateTitle(template) },
-                    trailingContent = if (choosing) null else ({
-                        androidx.compose.runtime.key(template.id) {
-                            ActionMenu("模板", enabled = !saving,
-                                onEdit = { draft = TemplateDraft(template.id, template.name, template.rule) },
-                                onCopy = { draft = TemplateDraft(null, "${template.name.take(57)} 副本", template.rule) },
-                                requestDelete = { deleteTarget = template })
+            if (templates.isNotEmpty()) {
+                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    shape = MaterialTheme.shapes.extraLarge, placeholder = { Text("搜索模板名称") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    trailingIcon = if (query.isBlank()) null else ({
+                        IconButton({ query = "" }) { Icon(Icons.Rounded.Close, "清空搜索") }
+                    }))
+            }
+            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (sections.isEmpty() && query.isNotBlank()) item { Text("没有匹配的模板") }
+                sections.forEach { (title, rows) ->
+                    item(key = "section:$title") {
+                        FoldRow(title, rows.size.toString(), title !in folded) {
+                            folded = if (title in folded) folded - title else folded + title
                         }
-                    }),
-                    supportingContent = {
-                        Column {
-                            TemplateRoutes(template, names, probeMinutes)
-                            if (invalid) Text("代理绑定不可用", color = MaterialTheme.colorScheme.error)
+                    }
+                    if (title !in folded) items(rows, key = { "template:" + it.id }) { template ->
+                        val id = template.id
+                        val rule = template.rule
+                        val invalid = template.applicationPatch().hasUnavailableReference(names.keys)
+                        val count = matches[rule.listKey()].orEmpty().size
+                        val isPinned = id in pinned
+                        Surface(Modifier.animateItem().fillMaxWidth(), shape = MaterialTheme.shapes.large,
+                            color = if (selectedId == id) MaterialTheme.colorScheme.secondaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh) {
+                            Column(Modifier.clickable(enabled = !saving) {
+                                if (choosing) selectedId = id
+                                else draft = TemplateDraft(id, template.name, rule)
+                            }.padding(start = 14.dp, end = 6.dp, bottom = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(template.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                    IconButton(enabled = !saving, onClick = {
+                                        updatePins(if (isPinned) pinned - id else pinned + id)
+                                        folded = folded - "已置顶" - rule.policy.labelZh
+                                    }) {
+                                        Icon(if (isPinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+                                            if (isPinned) "取消置顶" else "置顶",
+                                            tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (!choosing) ActionMenu("模板", enabled = !saving,
+                                        onEdit = { draft = TemplateDraft(id, template.name, rule) },
+                                        onCopy = { draft = TemplateDraft(null, "${template.name.take(57)} 副本", rule) },
+                                        requestDelete = { deleteTarget = template })
+                                }
+                                PolicyPills(rule.policy, summarizeAppPolicy(rule, true, names))
+                                if (rule.hasPreferredProxyBinding) Text(groupHint(rule, probeMinutes).orEmpty(),
+                                    Modifier.padding(top = 5.dp), style = MaterialTheme.typography.bodySmall)
+                                if (invalid) Text("代理绑定不可用", color = MaterialTheme.colorScheme.error)
+                                if (count > 0) TextButton({ viewing = id }, contentPadding = PaddingValues(0.dp)) {
+                                    Text("$count 个应用配置一致  ›", style = MaterialTheme.typography.labelMedium)
+                                } else Text("暂无匹配应用", Modifier.padding(vertical = 7.dp),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
-                    },
-                    modifier = Modifier.clickable(enabled = !saving) {
-                        if (choosing) selectedId = template.id
-                        else draft = TemplateDraft(template.id, template.name, template.rule)
-                    },
-                )
-                HorizontalDivider()
+                    }
+                }
             }
             if (choosing && selected != null) {
-                TemplateTitle(selected)
-                TemplateRoutes(selected, names, probeMinutes, expanded = true)
+                Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                    TemplateTitle(selected)
+                    TemplateRoutes(selected, names, probeMinutes, expanded = true)
+                }
                 val patch = selected.applicationPatch()
                 if (patch.hasUnavailableReference(names.keys)) {
                     InvalidProxyBindingNote()
@@ -181,6 +250,7 @@ internal fun RoutingTemplatesSheet(
                 TextButton(enabled = !saving, onClick = {
                     submit {
                         onDelete(target.id)
+                        updatePins(pinned - target.id)
                         deleteTarget = null
                     }
                 }) { Text("删除模板") }

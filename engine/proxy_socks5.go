@@ -301,6 +301,8 @@ func (s *Socks5Outbound) DialTCP(ctx context.Context, phys PhysicalDialer, targe
 	return conn, nil
 }
 
+var socksPackets = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
+
 type socks5UDPConn struct {
 	ctrl      net.Conn
 	pkt       net.PacketConn
@@ -309,7 +311,9 @@ type socks5UDPConn struct {
 }
 
 func (c *socks5UDPConn) Read(b []byte) (int, error) {
-	buf := make([]byte, 65535)
+	bp := socksPackets.Get().(*[]byte)
+	defer socksPackets.Put(bp)
+	buf := *bp
 	n, _, err := c.pkt.ReadFrom(buf)
 	if err != nil {
 		return 0, err

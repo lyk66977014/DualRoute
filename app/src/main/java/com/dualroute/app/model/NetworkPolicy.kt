@@ -335,6 +335,8 @@ data class ProxyHealthUi(
     val hasV4: Boolean = false,
     val hasV6: Boolean = false,
     val exitChecked: Boolean = false,
+    val manualSample: Boolean = false,
+    val manualFailed: Boolean = false,
 )
 
 const val PROXY_GROUP_REF_PREFIX = "group:"
@@ -649,15 +651,19 @@ data class PhysicalNetworkInfo(
         val rawSimOp = simCarrierName.trim()
         val netOp = carrierName.trim()
         val simOp = if (rawSimOp.equals("Android", ignoreCase = true) && netOp.isNotEmpty()) "" else rawSimOp
-        val simPart = listOf(simOp, simIso).filter { it.isNotEmpty() }.joinToString(" · ")
-        val netPart = listOf(netOp, netIso).filter { it.isNotEmpty() }.joinToString(" · ")
+        fun label(name: String, iso: String): String {
+            if (iso.length != 2 || iso.any { it !in 'A'..'Z' }) return name
+            val flag = buildString { iso.forEach { appendCodePoint(0x1F1E6 + (it - 'A')) } }
+            return "$flag ${name.ifBlank { iso }}"
+        }
+        val home = label(simOp, simIso)
+        val current = label(netOp, netIso)
+        val abroad = simIso.isNotEmpty() && netIso.isNotEmpty() && simIso != netIso
         return when {
-            simOp.isNotEmpty() && netPart.isNotEmpty() &&
-                (isRoaming || (simIso.isNotEmpty() && netIso.isNotEmpty() && simIso != netIso)) &&
-                !simPart.equals(netPart, ignoreCase = true) -> "$simPart → 漫游 $netPart"
-            simOp.isNotEmpty() -> simPart
-            netPart.isNotEmpty() -> netPart
-            else -> simPart
+            (isRoaming || abroad) && home.isNotEmpty() && current.isNotEmpty() &&
+                !home.equals(current, ignoreCase = true) -> "$home → $current"
+            simOp.isNotEmpty() -> home
+            else -> current.ifBlank { home }
         }
     }
 }
@@ -700,12 +706,29 @@ data class EngineStatsUi(
     val groupActivity: Map<String, Long> = emptyMap(),
     val uidStats: Map<Int, UidTrafficStatsUi> = emptyMap(),
     val nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
+    val manualResults: Map<String, ProxyHealthUi> = emptyMap(),
     val recentEvents: List<RouteEventUi> = emptyList(),
-)
+) {
+    /** UI only. Routing and URLTest must always read nodeHealth directly. */
+    fun displayHealth(): Map<String, ProxyHealthUi> {
+        if (manualResults.isEmpty()) return nodeHealth
+        val shown = nodeHealth.toMutableMap()
+        for ((key, sample) in manualResults) {
+            val live = nodeHealth[key]
+            if (live != null && (live.status != "HEALTHY" || sample.lastCheckedAt < live.lastCheckedAt)) continue
+            shown[key] = when {
+                sample.status != "HEALTHY" && live != null -> live.copy(manualFailed = true)
+                else -> sample.copy(manualSample = true)
+            }
+        }
+        return shown
+    }
+}
 
 data class InstalledAppItem(
     val sharedCount: Int = 1,
     val sharedConflict: Boolean = false,
+    val sharedPartiallyManaged: Boolean = false,
     val packageName: String,
     val label: String,
     val uid: Int,

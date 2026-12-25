@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -64,7 +65,37 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 
 // Status consumers never need the host, password, subscription URL or other node credentials.
-data class BoundNodeLabel(val name: String, val healthKey: String)
+data class BoundNodeLabel(val name: String, val healthKey: String) {
+    val nodeId get() = healthKey.substringAfter(":node:")
+    val wifi get() = healthKey.startsWith("WIFI:")
+}
+
+// Keep one display row per physical path, even for a node shared by both networks.
+internal fun boundNodeLabels(
+    candidates: List<ProxyNodeConfig>,
+    rules: Collection<AppRoutingRule>,
+): List<BoundNodeLabel> {
+    val byId = candidates.associateBy { it.id }
+    val labels = linkedMapOf<String, BoundNodeLabel>()
+    fun addLabels(network: String, ref: OutboundRef) {
+        if (ref.type != OutboundType.PROXY) return
+        for (id in ref.nodeIds) {
+            val node = byId[id] ?: continue
+            val key = "$network:node:$id"
+            labels.putIfAbsent(key, BoundNodeLabel(node.name, key))
+        }
+    }
+    for (rule in rules) {
+        if (rule.policy == AppNetworkPolicy.CELLULAR_FIRST) {
+            addLabels("CELLULAR", rule.cellularOutbound)
+            addLabels("WIFI", rule.wifiOutbound)
+        } else {
+            addLabels("WIFI", rule.wifiOutbound)
+            addLabels("CELLULAR", rule.cellularOutbound)
+        }
+    }
+    return labels.values.toList()
+}
 
 data class WidgetProxySummary(
     val label: String = "代理出站 · 无绑定",
@@ -83,7 +114,14 @@ data class ConfigApplyFeedback(
     val message: String,
 )
 
+data class AppliedDns(
+    val wifiDnsMode: WifiDnsMode, val wifiCustomDns: String,
+    val cellularDnsMode: CellularDnsMode, val cellularCustomDns: String,
+    val proxyDnsMode: ProxyDnsMode, val proxyCustomDns: String,
+)
+
 data class ServiceUiState(
+    val appliedDns: AppliedDns? = null,
     val running: Boolean = false,
     val statusText: String = "未运行",
     val managedAppCount: Int = 0,
@@ -153,6 +191,7 @@ internal data class AppliedRuntimeSnapshot(
     val wifiCustomDns: String = "",
     val cellularDnsMode: CellularDnsMode = CellularDnsMode.CARRIER_AUTO,
     val cellularCustomDns: String = "",
+    val proxyIpv6Enabled: Boolean = false,
     val proxyDnsMode: ProxyDnsMode = ProxyDnsMode.CLOUDFLARE,
     val proxyCustomDns: String = "",
 )
@@ -237,7 +276,8 @@ internal object AppliedSnapshotHelper {
             oldSnap.wifiCustomDns != newSnap.wifiCustomDns
         val cellDnsChanged = oldSnap.cellularDnsMode != newSnap.cellularDnsMode ||
             oldSnap.cellularCustomDns != newSnap.cellularCustomDns
-        val proxyDnsChanged = oldSnap.proxyDnsMode != newSnap.proxyDnsMode ||
+        val proxyDnsChanged = oldSnap.proxyIpv6Enabled != newSnap.proxyIpv6Enabled ||
+            oldSnap.proxyDnsMode != newSnap.proxyDnsMode ||
             oldSnap.proxyCustomDns != newSnap.proxyCustomDns
         val lanBypassChanged = oldSnap.lanBypassEnabled != newSnap.lanBypassEnabled
 
@@ -355,22 +395,28 @@ class DualRouteVpnService : VpnService() {
 
         fun dismissAllowlistConfirmation() {
             if (_uiState.value.pendingAllowlistConfirmation != null) {
-                _uiState.value = _uiState.value.copy(pendingAllowlistConfirmation = null)
+                _uiState.update { it.copy(pendingAllowlistConfirmation = null) }
             }
         }
 
-        fun start(context: Context) {
-            BootDelayJobService.cancel(context)
-            context.startForegroundService(
-                Intent(context, DualRouteVpnService::class.java).setAction(ACTION_START)
-            )
-        }
+        private const val EXTRA_TRANSITION = "transition_ticket"
+        private val target = ToggleTarget()
 
-        fun stop(context: Context) {
+        // Widget and tile callbacks run on the main thread. Keep the displayed state factual.
+        internal fun runningForToggle() = target.running(uiState.value.running)
+
+        fun start(context: Context) = requestRunning(context, true)
+        fun stop(context: Context) = requestRunning(context, false)
+
+        private fun requestRunning(context: Context, running: Boolean) {
             BootDelayJobService.cancel(context)
-            context.startService(
-                Intent(context, DualRouteVpnService::class.java).setAction(ACTION_STOP)
-            )
+            target.submit(running) { ticket ->
+                val intent = Intent(context, DualRouteVpnService::class.java)
+                    .setAction(if (running) ACTION_START else ACTION_STOP)
+                    .putExtra(EXTRA_TRANSITION, ticket)
+                val result = if (running) context.startForegroundService(intent) else context.startService(intent)
+                result != null
+            }
         }
 
         fun reload(context: Context) {
@@ -383,8 +429,7 @@ class DualRouteVpnService : VpnService() {
 
         fun markConfigPendingRestart(reason: String? = null) {
             editRevision.incrementAndGet()
-            val marked = applyPendingRestartMark(_uiState.value, reason)
-            _uiState.value = marked.copy(pendingAllowlistConfirmation = null)
+            _uiState.update { applyPendingRestartMark(it, reason).copy(pendingAllowlistConfirmation = null) }
         }
 
         fun restartToApplyConfig(
@@ -402,8 +447,7 @@ class DualRouteVpnService : VpnService() {
                 }
                 context.startService(intent)
             } else {
-                _uiState.value = clearPendingRestartMark(_uiState.value)
-                    .copy(pendingAllowlistConfirmation = null)
+                _uiState.update { clearPendingRestartMark(it).copy(pendingAllowlistConfirmation = null) }
             }
         }
 
@@ -473,13 +517,19 @@ class DualRouteVpnService : VpnService() {
 
     private fun commitAppliedSnapshot(snap: AppliedRuntimeSnapshot) {
         appliedSnapshot = snap
+        _uiState.update { state ->
+            state.copy(appliedDns = if (snap.probeEpoch == 0L) null else AppliedDns(
+                snap.wifiDnsMode, snap.wifiCustomDns, snap.cellularDnsMode, snap.cellularCustomDns,
+                snap.proxyDnsMode, snap.proxyCustomDns,
+            ))
+        }
         urlTestJob?.cancel()
         urlTestJob = null
         activeGroupPrimary.keys.retainAll(snap.boundUrlGroups().flatMap {
             listOf("WIFI:${it.group.id}", "CELLULAR:${it.group.id}")
         }.toSet())
         if (snap.rules.isEmpty()) {
-            _uiState.value = _uiState.value.copy(proxyDemand = false, boundNodes = emptyList(), widgetProxySummary = WidgetProxySummary())
+            _uiState.update { it.copy(proxyDemand = false, boundNodes = emptyList(), widgetProxySummary = WidgetProxySummary()) }
             if (!stoppingOrStopped && snap.probeEpoch != 0L) {
                 // Standby has no TUN, but user-initiated tests still need protected sockets.
                 NativeEngine.nativeAttachCallback(nativeCallback)
@@ -517,6 +567,7 @@ class DualRouteVpnService : VpnService() {
             wifiCustomDns = settings.wifiCustomDns,
             cellularDnsMode = settings.cellularDnsMode,
             cellularCustomDns = settings.cellularCustomDns,
+            proxyIpv6Enabled = settings.proxyIpv6Enabled,
             proxyDnsMode = settings.proxyDnsMode,
             proxyCustomDns = settings.proxyCustomDns,
         )
@@ -555,13 +606,28 @@ class DualRouteVpnService : VpnService() {
         nodeStore = ProxyNodeStore(applicationContext)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    private val commands = ServiceCommands()
+    private var activeStart = 0L
+
+    // Acquire or enqueue on the main thread in delivery order. Heavy work stays on IO.
+    private fun enqueueTransition(ticket: Long = 0L, block: suspend () -> Unit) {
+        scope.launch(Dispatchers.Main.immediate) {
+            serviceMutex.withLock { kotlinx.coroutines.withContext(Dispatchers.IO) { block() } }
+        }.invokeOnCompletion { target.complete(ticket) }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = synchronized(commands) {
+        handleCommand(intent, startId)
+    }
+
+    private fun handleCommand(intent: Intent?, startId: Int): Int {
+        commands.delivered(startId)
+        val ticket = intent?.getLongExtra(EXTRA_TRANSITION, 0L) ?: 0L
         when (intent?.action) {
             ACTION_STOP -> {
-                _uiState.value = _uiState.value.copy(statusText = "正在停止...")
-                scope.launch {
-                    serviceMutex.withLock { stopAllLocked(stopSelfNow = true) }
-                }
+                _uiState.update { it.copy(statusText = "正在停止...") }
+                val token = commands.transition()
+                enqueueTransition(ticket) { stopAllLocked(stopSelfNow = true, token = token) }
                 return START_NOT_STICKY
             }
             ACTION_RELOAD -> {
@@ -588,7 +654,8 @@ class DualRouteVpnService : VpnService() {
             }
             ACTION_REFRESH_LOCKDOWN -> {
                 if (_uiState.value.running) {
-                    _uiState.value = _uiState.value.copy(isSystemLockdownEnabled = readLockdownEnabled())
+                    val lockdown = readLockdownEnabled()
+                    _uiState.update { if (it.running) it.copy(isSystemLockdownEnabled = lockdown) else it }
                 }
                 return START_STICKY
             }
@@ -611,16 +678,21 @@ class DualRouteVpnService : VpnService() {
                 return START_STICKY
             }
             else -> {
-                if (destroyed || stoppingOrStopped) return START_NOT_STICKY
-                if (_uiState.value.running && tracker != null) return START_STICKY
-                startInForeground("正在启动双网分应用路由...")
-                scope.launch {
-                    serviceMutex.withLock {
-                        if (destroyed || stoppingOrStopped || tracker != null) return@withLock
-                        val revision = editRevision.get()
-                        startRouting()
-                        if (revision != editRevision.get()) markConfigPendingRestart("另有新配置待生效")
-                    }
+                if (destroyed) {
+                    target.complete(ticket)
+                    return START_NOT_STICKY
+                }
+                val token = commands.transition {
+                    startInForeground(if (_uiState.value.running) _uiState.value.statusText else "正在启动双网分应用路由...")
+                }
+                enqueueTransition(ticket) {
+                    if (destroyed || !commands.current(token)) return@enqueueTransition
+                    activeStart = token
+                    if (tracker != null) return@enqueueTransition
+                    stoppingOrStopped = false
+                    val revision = editRevision.get()
+                    startRouting()
+                    if (revision != editRevision.get()) markConfigPendingRestart("另有新配置待生效")
                 }
                 return START_STICKY
             }
@@ -652,16 +724,19 @@ class DualRouteVpnService : VpnService() {
         if (prepared.rules.isEmpty()) {
             closeTunAndEngine()
             commitAppliedSnapshot(prepared.copy(managedPackages = emptySet()))
-            _uiState.value = _uiState.value.copy(
-                running = true,
-                statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
-                managedAppCount = 0,
-                appliedManagedPackages = emptySet(),
-                isSystemLockdownEnabled = readLockdownEnabled(),
-                lastError = null,
-                pendingConfigRestart = false,
-                pendingConfigRestartReason = null,
-            )
+            val lockdownNow = readLockdownEnabled()
+            _uiState.update { state ->
+                state.copy(
+                    running = true,
+                    statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
+                    managedAppCount = 0,
+                    appliedManagedPackages = emptySet(),
+                    isSystemLockdownEnabled = lockdownNow,
+                    lastError = null,
+                    pendingConfigRestart = false,
+                    pendingConfigRestartReason = null,
+                )
+            }
             updateNotification("待机中 · 0 个受管应用")
             DualRouteTileService.requestSync(applicationContext)
             startStatsLoop()
@@ -704,21 +779,24 @@ class DualRouteVpnService : VpnService() {
         )
 
         if (gate is AllowlistGateDecision.RequireConfirmation) {
-            _uiState.value = _uiState.value.copy(
-                isSystemLockdownEnabled = liveLockdown,
-                appliedManagedPackages = currentTun.managedPackages,
-                pendingAllowlistConfirmation = AllowlistConfirmationRequest(
-                    requestId = confirmReqSeq.incrementAndGet(),
-                    targetManagedPackages = gate.targetManagedPackages,
+            val confirmationId = confirmReqSeq.incrementAndGet()
+            _uiState.update { state ->
+                state.copy(
+                    isSystemLockdownEnabled = liveLockdown,
                     appliedManagedPackages = currentTun.managedPackages,
-                ),
-            )
+                    pendingAllowlistConfirmation = AllowlistConfirmationRequest(
+                        requestId = confirmationId,
+                        targetManagedPackages = gate.targetManagedPackages,
+                        appliedManagedPackages = currentTun.managedPackages,
+                    ),
+                )
+            }
             return
         }
 
         // Clear any superseded confirmation prompt once gate approves proceeding.
         if (_uiState.value.pendingAllowlistConfirmation != null) {
-            _uiState.value = _uiState.value.copy(pendingAllowlistConfirmation = null)
+            _uiState.update { it.copy(pendingAllowlistConfirmation = null) }
         }
 
         // Case 1: User removed all managed apps -> enter zero-overhead standby cleanly.
@@ -726,22 +804,25 @@ class DualRouteVpnService : VpnService() {
             closeTunAndEngine()
             commitAppliedSnapshot(prepared.copy(managedPackages = emptySet()))
             tracker?.updateCellularKeepAlive(false)
-            _uiState.value = _uiState.value.copy(
-                running = true,
-                statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
-                managedAppCount = 0,
-                appliedManagedPackages = emptySet(),
-                isSystemLockdownEnabled = liveLockdown,
-                pendingAllowlistConfirmation = null,
-                lastApplyFeedback = if (userRestart) {
-                    ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, "已应用配置：当前 0 个受管应用，进入零拦截待机")
-                } else {
-                    _uiState.value.lastApplyFeedback
-                },
-                lastError = vaultWarning,
-                pendingConfigRestart = false,
-                pendingConfigRestartReason = null,
-            )
+            val feedbackId = if (userRestart) applyFeedbackSeq.incrementAndGet() else 0L
+            _uiState.update { state ->
+                state.copy(
+                    running = true,
+                    statusText = "待机中 · 全部应用遵循系统默认，零拦截开销",
+                    managedAppCount = 0,
+                    appliedManagedPackages = emptySet(),
+                    isSystemLockdownEnabled = liveLockdown,
+                    pendingAllowlistConfirmation = null,
+                    lastApplyFeedback = if (userRestart) {
+                        ConfigApplyFeedback(feedbackId, true, "已应用配置：当前 0 个受管应用，进入零拦截待机")
+                    } else {
+                        state.lastApplyFeedback
+                    },
+                    lastError = vaultWarning,
+                    pendingConfigRestart = false,
+                    pendingConfigRestartReason = null,
+                )
+            }
             updateNotification("待机中 · 0 个受管应用")
             DualRouteTileService.requestSync(applicationContext)
             DualRouteWidgetUpdater.requestUpdate(applicationContext)
@@ -848,29 +929,33 @@ class DualRouteVpnService : VpnService() {
                 } else {
                     "运行中 · 已托管 $actualCount 个应用，其余应用绕过 VPN"
                 }
-                _uiState.value = _uiState.value.copy(
-                    running = true,
-                    statusText = status,
-                    managedAppCount = actualCount,
-                    appliedManagedPackages = activeTunState.managedPackages,
-                    isSystemLockdownEnabled = readLockdownEnabled(),
-                    pendingAllowlistConfirmation = null,
-                    lastApplyFeedback = if (emitUserFeedback) {
-                        val msg = if (reuse) {
-                            "已重启内部路由并应用最新配置"
-                        } else if (outcome.failedPackages.isNotEmpty()) {
-                            "已重建 VPN（实际接管 $actualCount 个，${outcome.failedPackages.size} 个添加失败）"
+                val lockdownNow = readLockdownEnabled()
+                val feedbackId = if (emitUserFeedback) applyFeedbackSeq.incrementAndGet() else 0L
+                _uiState.update { state ->
+                    state.copy(
+                        running = true,
+                        statusText = status,
+                        managedAppCount = actualCount,
+                        appliedManagedPackages = activeTunState.managedPackages,
+                        isSystemLockdownEnabled = lockdownNow,
+                        pendingAllowlistConfirmation = null,
+                        lastApplyFeedback = if (emitUserFeedback) {
+                            val msg = if (reuse) {
+                                "已重启内部路由并应用最新配置"
+                            } else if (outcome.failedPackages.isNotEmpty()) {
+                                "已重建 VPN（实际接管 $actualCount 个，${outcome.failedPackages.size} 个添加失败）"
+                            } else {
+                                "已重建 VPN 并应用最新受管名单（$actualCount 个应用）"
+                            }
+                            ConfigApplyFeedback(feedbackId, true, msg)
                         } else {
-                            "已重建 VPN 并应用最新受管名单（$actualCount 个应用）"
-                        }
-                        ConfigApplyFeedback(applyFeedbackSeq.incrementAndGet(), true, msg)
-                    } else {
-                        _uiState.value.lastApplyFeedback
-                    },
-                    lastError = partialErr,
-                    pendingConfigRestart = false,
-                    pendingConfigRestartReason = null,
-                )
+                            state.lastApplyFeedback
+                        },
+                        lastError = partialErr,
+                        pendingConfigRestart = false,
+                        pendingConfigRestartReason = null,
+                    )
+                }
                 updateNotification("运行中 · $actualCount 个受管应用")
                 startWidgetSyncLoop()
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
@@ -884,67 +969,77 @@ class DualRouteVpnService : VpnService() {
                 } else {
                     "运行中 · 保留原接管 ($count 应用)，新配置未生效"
                 }
-                _uiState.value = _uiState.value.copy(
-                    running = true,
-                    statusText = preservedStatus,
-                    managedAppCount = count,
-                    appliedManagedPackages = activeTunState.managedPackages,
-                    isSystemLockdownEnabled = readLockdownEnabled(),
-                    pendingAllowlistConfirmation = null,
-                    lastApplyFeedback = if (emitUserFeedback) {
-                        ConfigApplyFeedback(
-                            applyFeedbackSeq.incrementAndGet(),
-                            false,
-                            "重建 VPN 失败，已保留原配置与接管：${outcome.errorMessage}",
-                        )
-                    } else {
-                        _uiState.value.lastApplyFeedback
-                    },
-                    lastError = "重建 VPN 失败，已完整保留原规则与原接管：${outcome.errorMessage}",
-                    pendingConfigRestart = true,
-                    pendingConfigRestartReason = "新配置未生效，点击重试",
-                )
+                val lockdownNow = readLockdownEnabled()
+                val feedbackId = if (emitUserFeedback) applyFeedbackSeq.incrementAndGet() else 0L
+                _uiState.update { state ->
+                    state.copy(
+                        running = true,
+                        statusText = preservedStatus,
+                        managedAppCount = count,
+                        appliedManagedPackages = activeTunState.managedPackages,
+                        isSystemLockdownEnabled = lockdownNow,
+                        pendingAllowlistConfirmation = null,
+                        lastApplyFeedback = if (emitUserFeedback) {
+                            ConfigApplyFeedback(
+                                feedbackId,
+                                false,
+                                "重建 VPN 失败，已保留原配置与接管：${outcome.errorMessage}",
+                            )
+                        } else {
+                            state.lastApplyFeedback
+                        },
+                        lastError = "重建 VPN 失败，已完整保留原规则与原接管：${outcome.errorMessage}",
+                        pendingConfigRestart = true,
+                        pendingConfigRestartReason = "新配置未生效，点击重试",
+                    )
+                }
                 updateNotification(if (activeTunState.inBlackhole) "引擎异常 · 已保持隔离防泄漏 ($count 应用)" else "运行中 · 保留原接管 ($count 应用)")
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
             }
             is TunHandoverOutcome.FailClosedBlackhole -> {
                 urlTestJob?.cancel()
                 NativeEngine.nativeUpdatePolicies("{}")
-                _uiState.value = _uiState.value.copy(proxyDemand = false, boundNodes = emptyList(), widgetProxySummary = WidgetProxySummary("代理出站 · 已隔离", "阻断"))
+                _uiState.update { it.copy(proxyDemand = false, boundNodes = emptyList(), widgetProxySummary = WidgetProxySummary("代理出站 · 已隔离", "阻断")) }
                 // Android ALREADY handed over routes to newTun (B), but native engine failed to start.
                 // activeTunState now holds (newTun, B, inBlackhole=true) as the single source of truth,
                 // so any subsequent request (e.g. B -> A) compares against B and enforces confirmation & protection.
                 val count = activeTunState.managedPackages.size
-                _uiState.value = _uiState.value.copy(
-                    running = true,
-                    statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
-                    managedAppCount = count,
-                    appliedManagedPackages = activeTunState.managedPackages,
-                    isSystemLockdownEnabled = readLockdownEnabled(),
-                    pendingAllowlistConfirmation = null,
-                    lastApplyFeedback = if (emitUserFeedback) {
-                        ConfigApplyFeedback(
-                            applyFeedbackSeq.incrementAndGet(),
-                            false,
-                            "原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持黑洞隔离，请重试",
-                        )
-                    } else {
-                        _uiState.value.lastApplyFeedback
-                    },
-                    lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
-                    pendingConfigRestart = true,
-                    pendingConfigRestartReason = "引擎启动失败，点击重试",
-                )
+                val lockdownNow = readLockdownEnabled()
+                val feedbackId = if (emitUserFeedback) applyFeedbackSeq.incrementAndGet() else 0L
+                _uiState.update { state ->
+                    state.copy(
+                        running = true,
+                        statusText = "引擎异常 · 已保持黑洞隔离 ($count 应用)",
+                        managedAppCount = count,
+                        appliedManagedPackages = activeTunState.managedPackages,
+                        isSystemLockdownEnabled = lockdownNow,
+                        pendingAllowlistConfirmation = null,
+                        lastApplyFeedback = if (emitUserFeedback) {
+                            ConfigApplyFeedback(
+                                feedbackId,
+                                false,
+                                "原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持黑洞隔离，请重试",
+                            )
+                        } else {
+                            state.lastApplyFeedback
+                        },
+                        lastError = "Go 原生引擎启动失败 (code=${outcome.nativeErrorCode})，已保持 TUN 隔离防止流量泄漏，请重试或停止服务",
+                        pendingConfigRestart = true,
+                        pendingConfigRestartReason = "引擎启动失败，点击重试",
+                    )
+                }
                 updateNotification("引擎异常 · 已保持隔离防泄漏 ($count 应用)")
                 DualRouteWidgetUpdater.requestUpdate(applicationContext)
             }
             is TunHandoverOutcome.InitialFailed -> {
-                _uiState.value = _uiState.value.copy(
-                    running = false,
-                    statusText = "启动失败",
-                    appliedManagedPackages = emptySet(),
-                    lastError = outcome.errorMessage,
-                )
+                _uiState.update { state ->
+                    state.copy(
+                        running = false,
+                        statusText = "启动失败",
+                        appliedManagedPackages = emptySet(),
+                        lastError = outcome.errorMessage,
+                    )
+                }
                 stopAllLocked(stopSelfNow = true)
             }
         }
@@ -1007,7 +1102,7 @@ class DualRouteVpnService : VpnService() {
                 }
             }
         }
-        _uiState.value = _uiState.value.copy(networks = snap)
+        _uiState.update { it.copy(networks = snap) }
         val widgetNetKey = "${snap.wifi.isReady}|${snap.wifi.publicIp}|${snap.wifi.publicRegion}|${snap.cellular.isReady}|${snap.cellular.publicIp}|${snap.cellular.publicRegion}"
         if (widgetNetKey != lastWidgetPushKey) {
             lastWidgetPushKey = widgetNetKey
@@ -1083,6 +1178,7 @@ class DualRouteVpnService : VpnService() {
             lanBypass = cfg.lanBypassEnabled,
             resetFallbackOnRecovery = cfg.resetFallbackOnRecovery,
             proxyEnabled = cfg.proxyFeatureEnabled,
+            proxyIpv6Enabled = cfg.proxyIpv6Enabled,
             proxyDnsModeVal = cfg.proxyDnsMode,
             proxyCustomDnsVal = cfg.proxyCustomDns,
         )
@@ -1097,6 +1193,7 @@ class DualRouteVpnService : VpnService() {
         lanBypass: Boolean = appliedSnapshot.lanBypassEnabled,
         resetFallbackOnRecovery: Boolean = appliedSnapshot.resetFallbackOnRecovery,
         proxyEnabled: Boolean = appliedSnapshot.proxyFeatureEnabled,
+        proxyIpv6Enabled: Boolean = appliedSnapshot.proxyIpv6Enabled,
         proxyDnsModeVal: ProxyDnsMode = appliedSnapshot.proxyDnsMode,
         proxyCustomDnsVal: String = appliedSnapshot.proxyCustomDns,
     ) {
@@ -1158,6 +1255,7 @@ class DualRouteVpnService : VpnService() {
             lanBypass = lanBypass,
             resetFallbackOnRecovery = resetFallbackOnRecovery,
             proxyFeatureEnabled = demand,
+            proxyIpv6Enabled = proxyIpv6Enabled,
             proxyDns = effectiveProxyDns,
             proxyNodes = candidates,
             uidRules = uidRules,
@@ -1165,27 +1263,9 @@ class DualRouteVpnService : VpnService() {
             fallbackWaitSec = probeMinutes * 60,
         )
         NativeEngine.nativeUpdatePolicies(payload)
-        val byId = candidates.associateBy { it.id }
-        val labels = linkedMapOf<String, BoundNodeLabel>()
-        fun addLabels(network: String, ref: OutboundRef) {
-            if (ref.type != OutboundType.PROXY) return
-            for (id in ref.nodeIds) {
-                val node = byId[id] ?: continue
-                labels.putIfAbsent(id, BoundNodeLabel(node.name, "$network:node:$id"))
-            }
-        }
-        for (rule in uidRules.values) {
-            if (rule.policy == AppNetworkPolicy.CELLULAR_FIRST) {
-                addLabels("CELLULAR", rule.cellularOutbound)
-                addLabels("WIFI", rule.wifiOutbound)
-            } else {
-                addLabels("WIFI", rule.wifiOutbound)
-                addLabels("CELLULAR", rule.cellularOutbound)
-            }
-        }
-        val bound = labels.values.toList()
+        val bound = boundNodeLabels(candidates, uidRules.values)
         val summary = computeWidgetProxySummary(bound, _uiState.value.stats, demand)
-        _uiState.value = _uiState.value.copy(widgetProxySummary = summary, proxyDemand = demand, boundNodes = bound)
+        _uiState.update { it.copy(widgetProxySummary = summary, proxyDemand = demand, boundNodes = bound) }
         DualRouteWidgetUpdater.requestUpdate(applicationContext)
     }
 
@@ -1230,7 +1310,7 @@ class DualRouteVpnService : VpnService() {
                     lastWifiBytes = stats.wifiBytes
                     lastCellBytes = stats.cellularBytes
                     lastProxySummary = finalSummary
-                    _uiState.value = _uiState.value.copy(stats = stats, widgetProxySummary = finalSummary)
+                    _uiState.update { it.copy(stats = stats, widgetProxySummary = finalSummary) }
                     DualRouteWidgetUpdater.requestUpdate(applicationContext)
                 }
             }
@@ -1250,7 +1330,7 @@ class DualRouteVpnService : VpnService() {
                 }
                 val stats = NativeEngine.getStats()
                 if (stats != _uiState.value.stats) {
-                    _uiState.value = _uiState.value.copy(stats = stats)
+                    _uiState.update { it.copy(stats = stats) }
                 }
                 delay(1000)
             }
@@ -1260,7 +1340,9 @@ class DualRouteVpnService : VpnService() {
     private fun scheduleInitialConnectivityProbe() {
         initialProbeJob?.cancel()
         initialProbeJob = scope.launch {
+            // Public IP metadata is display-only. Network readiness probes run independently.
             delay(2_000)
+            _uiVisible.first { it }
             if (stoppingOrStopped) return@launch
             tracker?.probePublicExitIps()
         }
@@ -1270,7 +1352,7 @@ class DualRouteVpnService : VpnService() {
         probeMutex.withLock {
             val valid = serviceMutex.withLock {
                 !stoppingOrStopped && !activeTunState.inBlackhole && appliedSnapshot === snap && snap.probeEpoch != 0L &&
-                    (snap.proxyFeatureEnabled || !_uiState.value.pendingConfigRestart)
+                    (auto != null || (!com.dualroute.app.data.ConfigLock.locked.value && !_uiState.value.pendingConfigRestart))
             }
             if (!valid) return
             val catalog = if (snap.proxyFeatureEnabled) snap.nodes else nodeStore.currentNodes()
@@ -1287,14 +1369,15 @@ class DualRouteVpnService : VpnService() {
             val payload = NativeEngine.encodePoliciesEnvelope(
                 lanBypass = false, resetFallbackOnRecovery = false, proxyFeatureEnabled = true,
                 proxyDns = emptyList(), uidRules = emptyMap(), proxyNodes = targets,
-                probeEpoch = snap.probeEpoch, probeWifi = paths?.wifi == true, probeCellular = paths?.cellular == true,
+                manual = auto == null, probeEpoch = snap.probeEpoch, probeWifi = paths?.wifi == true, probeCellular = paths?.cellular == true,
                 probeUrl = snap.probeUrl,
             )
             NativeEngine.nativeProbeCatalog(payload)
             serviceMutex.withLock {
                 if (stoppingOrStopped || appliedSnapshot !== snap || activeTunState.inBlackhole) return
-                _uiState.value = _uiState.value.copy(stats = NativeEngine.getStats())
-                if (snap.boundUrlGroups().any { groupId == null || it.group.id == groupId }) pushUidRulesToNative(snap)
+                val stats = NativeEngine.getStats()
+                _uiState.update { it.copy(stats = stats) }
+                if (auto != null && snap.boundUrlGroups().any { it.group.id == groupId }) pushUidRulesToNative(snap)
             }
         }
     }
@@ -1325,7 +1408,7 @@ class DualRouteVpnService : VpnService() {
         activeTunState = ActiveTunState()
     }
 
-    private fun stopAllLocked(stopSelfNow: Boolean) {
+    private fun stopAllLocked(stopSelfNow: Boolean, token: Long = activeStart) {
         if (stoppingOrStopped && !stopSelfNow) return
         stoppingOrStopped = true
         statsJob?.cancel()
@@ -1344,32 +1427,32 @@ class DualRouteVpnService : VpnService() {
         commitAppliedSnapshot(AppliedRuntimeSnapshot())
         lastNativeNetKey = ""
         lastUnderlyingHandles = emptyList()
-        _uiState.value = _uiState.value.copy(
-            running = false,
-            statusText = "已停止",
-            managedAppCount = 0,
-            appliedManagedPackages = emptySet(),
-            isSystemLockdownEnabled = false,
-            pendingAllowlistConfirmation = null,
-            pendingConfigRestart = false,
-            pendingConfigRestartReason = null,
-            stats = EngineStatsUi(),
-            widgetProxySummary = WidgetProxySummary(),
-        )
+        _uiState.update { state ->
+            state.copy(
+                running = false,
+                statusText = "已停止",
+                managedAppCount = 0,
+                appliedManagedPackages = emptySet(),
+                isSystemLockdownEnabled = false,
+                pendingAllowlistConfirmation = null,
+                pendingConfigRestart = false,
+                pendingConfigRestartReason = null,
+                stats = EngineStatsUi(),
+                widgetProxySummary = WidgetProxySummary(),
+            )
+        }
         DualRouteTileService.requestSync(applicationContext)
         DualRouteWidgetUpdater.requestUpdate(applicationContext)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        if (stopSelfNow) {
-            stopSelf()
-        }
+        if (stopSelfNow) commands.finish(token) { lastId ->
+            if (stopSelfResult(lastId)) stopForeground(STOP_FOREGROUND_REMOVE)
+        } else stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onRevoke() {
         Log.w(TAG, "VPN revoked by system or another VPN app")
-        _uiState.value = _uiState.value.copy(lastError = "VPN 权限被撤销或已被其他 VPN 应用接管")
-        scope.launch {
-            serviceMutex.withLock { stopAllLocked(stopSelfNow = true) }
-        }
+        _uiState.update { it.copy(lastError = "VPN 权限被撤销或已被其他 VPN 应用接管") }
+        val token = commands.transition()
+        enqueueTransition { stopAllLocked(stopSelfNow = true, token = token) }
     }
 
     override fun onDestroy() {

@@ -16,6 +16,36 @@ import org.junit.Test
 
 class AppliedSnapshotProbeAndDiffTest {
 
+    @Test fun statusRowsMatchEachNetworkAndNodeWithoutDuplicates() {
+        val wifi = OutboundRef(OutboundType.PROXY, listOf("uk", "jp", "missing"))
+        val cell = OutboundRef(OutboundType.PROXY, listOf("uk"))
+        val rule = AppRoutingRule(policy = AppNetworkPolicy.WIFI_FIRST, wifiOutbound = wifi, cellularOutbound = cell)
+        val rows = boundNodeLabels(listOf(node("uk"), node("jp")), listOf(rule, rule))
+        assertEquals(listOf("WIFI:node:uk", "WIFI:node:jp", "CELLULAR:node:uk"), rows.map { it.healthKey })
+        assertEquals(2, rows.distinctBy { it.nodeId }.size)
+        assertEquals(listOf(true, true, false), rows.map { it.wifi })
+        assertTrue(boundNodeLabels(emptyList(), listOf(rule)).isEmpty())
+    }
+
+
+    @Test fun proxyIpv6ChangeOnlyInvalidatesActiveProxyBindings() {
+        val wifi = AppRoutingRule(
+            policy = AppNetworkPolicy.WIFI_ONLY,
+            wifiOutbound = OutboundRef(OutboundType.PROXY, listOf("n1")),
+        )
+        val rules = mapOf(
+            "active" to wifi,
+            "hidden" to wifi.copy(policy = AppNetworkPolicy.CELLULAR_ONLY),
+            "direct" to AppRoutingRule(policy = AppNetworkPolicy.WIFI_FIRST),
+        )
+        val old = AppliedRuntimeSnapshot(rules = rules, nodes = listOf(node("n1")),
+            managedPackages = rules.keys, proxyFeatureEnabled = true)
+        assertFalse(old.proxyIpv6Enabled)
+        assertEquals(setOf("active"), AppliedSnapshotHelper.computeAffectedPackagesForReset(
+            old, old.copy(proxyIpv6Enabled = true)))
+    }
+
+
     private fun node(id: String, host: String = "$id.example.com", port: Int = 443, pass: String = "p1") =
         ProxyNodeConfig(
             id = id,

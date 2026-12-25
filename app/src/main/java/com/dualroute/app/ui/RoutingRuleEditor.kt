@@ -87,6 +87,9 @@ internal fun RoutingPolicyPatch.visibleBatchPatch(): RoutingPolicyPatch? {
     return RoutingPolicyPatch(chosen, wifi, cell, fallback)
 }
 
+internal fun RoutingPolicyPatch.forAppSave(sharedUid: Boolean): RoutingPolicyPatch =
+    if (sharedUid) checkNotNull(visibleBatchPatch()) else this
+
 internal fun List<AppRoutingRule>.commonRuleValues() = RoutingPolicyPatch(
     policy = map { it.policy }.distinct().singleOrNull(),
     wifiOutbound = map { it.wifiOutbound }.distinct().singleOrNull(),

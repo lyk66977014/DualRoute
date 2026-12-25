@@ -48,23 +48,26 @@ func (b retirements) finish() int {
 
 // Lock order: mu before connMu. Never close sockets while either lock is held.
 func (r *Router) retireLocked(match func(routeKey) bool) retirements {
+	return r.retireMatchingLocked(func(k routeKey, _ bool) bool { return match(k) })
+}
+func (r *Router) retireMatchingLocked(match func(routeKey, bool) bool) retirements {
 	var b retirements
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
 	for k, flag := range r.tickets {
-		if match(k) {
+		if match(k, false) {
 			flag.Store(true)
 			delete(r.tickets, k)
 		}
 	}
 	for id, d := range r.inFlightDials {
-		if match(d.route) {
+		if match(d.route, false) {
 			b.cancel = append(b.cancel, d.Cancel)
 			delete(r.inFlightDials, id)
 		}
 	}
 	for id, c := range r.conns {
-		if match(routeKey{c.UID, c.RuleGen, c.Handle, c.Kind, c.NodeID, c.PathKey, c.IsV6, c.VirtualDNS, c.IsLanBypass}) {
+		if match(routeKey{c.UID, c.RuleGen, c.Handle, c.Kind, c.NodeID, c.PathKey, c.IsV6, c.VirtualDNS, c.IsLanBypass}, !c.dns && !c.VirtualDNS) {
 			b.close = append(b.close, c.Closer)
 			delete(r.conns, id)
 		}
@@ -168,7 +171,7 @@ func proxyLinkChanged(host string, old, next PhysicalNet) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	if ip == nil {
-		return linkChanged(old, next)
+		return lostCapability(old, next)
 	}
 	return supportsFamily(old, ip.To4() == nil) != supportsFamily(next, ip.To4() == nil)
 }

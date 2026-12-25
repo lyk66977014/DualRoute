@@ -152,11 +152,11 @@ object ProxyUriParser {
     ): Result<SubscriptionFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = urlStr.trim()
-            require(trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
-                "订阅地址必须以 https:// 或 http:// 开头"
+            require(validSubscriptionUrl(trimmed)) {
+                "请填写有效的 HTTPS 或 HTTP 订阅地址"
             }
             val ua = customUserAgent.trim().ifBlank { DEFAULT_SUBSCRIPTION_UA }
-            val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(subscriptionRequestUrl(trimmed)).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
@@ -1259,4 +1259,12 @@ object ProxyUriParser {
     }
 
     private fun newNodeId(): String = UUID.randomUUID().toString()
+}
+
+// Encode literal spaces in the request query only. Preserve signed parameters byte-for-byte otherwise.
+internal fun subscriptionRequestUrl(raw: String): String {
+    val end = raw.indexOf('#').takeIf { it >= 0 } ?: raw.length
+    val start = raw.indexOf('?')
+    if (start !in 0 until end || ' ' !in raw) return raw
+    return raw.substring(0, start) + raw.substring(start, end).replace(" ", "%20") + raw.substring(end)
 }

@@ -4,13 +4,26 @@
 
 ## Beta 下载
 
-V0.8.7-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
+V0.8.8-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
 
-[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.7-beta/DualRoute-v0.8.7-arm64-release.apk)
+[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-arm64-release.apk)
 
-[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.7-beta/DualRoute-v0.8.7-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.7-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.8-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
 
 [Android 10–12 可使用 V0.8.4-beta](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta)
+
+## V0.8.8-beta 更新
+
+- 分应用列表支持按完整策略、出站或名称查看。点击共享 UID 徽标，可查看会一起变更的应用。
+- 手动配置锁可防止误改。解锁需验证身份，VPN 启停不受影响。
+- 代理 IPv6 默认关闭。代理 DNS 支持重复请求合并和短时缓存。直连与系统默认应用不受该开关限制。
+- **新导出的完整备份不加密，包含节点凭据和订阅地址。请勿上传到公开仓库或问题反馈区。**
+
+## 可选诊断版
+
+[下载独立诊断 APK（Universal）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-diagnostic-universal.apk) · [诊断说明与源码](https://github.com/lyk66977014/DualRoute/blob/diagnostic-v0.8.8-beta/DIAGNOSTIC.md)
+
+日常使用请选择上方标准版。诊断版独立安装、独立配置，同一 Android 空间只能启用一个 VPN。切换服务期间受管应用可能暂时走系统网络。诊断记录默认关闭，只在本机保存，请勿公开分享原始日志。零告警不能证明所有流量均受保护。
 
 ## 分应用策略
 
@@ -27,7 +40,7 @@ V0.8.7-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x8
 
 ## 换机与备份
 
-在设置中导出加密配置文件，在新设备导入并重新授权 VPN。请单独保管密码。本版仅提供完整加密备份的导入和导出，不再提供旧版规则 JSON 入口。导入完整备份会替换当前配置，运行中的路由需重启才能生效。
+在设置中导出完整配置，在新设备导入并重新授权 VPN。新备份无需密码，文件包含未加密的节点凭据和订阅链接，请妥善保管，只导入可信文件。旧加密备份仍需原密码。导入完整备份会替换当前配置，运行中的路由需重启才能生效。
 
 ## 核心特性
 - **四类六种分应用物理网络策略**：
@@ -48,7 +61,7 @@ V0.8.7-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x8
   - 订阅格式：原生支持 **Base64 / 明文分享链接**、**Clash / Clash Meta (Mihomo) YAML**、**sing-box JSON** 与二维码扫码导入，内置源码核验的主流客户端 User-Agent 预设与订阅编辑。
   - 策略组：`最低延迟 (URLTest)`（多选订阅、别名正则、全局检测网址、切换容差、空闲暂停定时测速）与 `故障转移 (主备)`。
 - **三通道隔离 DNS 与单栈防泄漏**：
-  - Wi-Fi 直连 DNS / 漫游移动数据 DNS / 代理远程 TCP DNS（TTL 钳制 ≤ 30s）；
+  - Wi-Fi 直连 DNS / 漫游移动数据 DNS / 代理远程 TCP DNS（可缓存的响应最多保留 30 秒）；
   - 纯 IPv4 直连物理网自动对 `AAAA` 返回空 `NOERROR`，消除异构双网下的 Happy Eyeballs 延迟与撞墙超时。
 - **物理网络绑定与本地加密**：
   - 直连由本机 `VpnService` + `android_setsocknetwork()` 绑定物理网络。代理模式使用用户配置的节点。应用不拆解 TLS。

@@ -114,6 +114,7 @@ func (rule AppPolicyRule) AllowProxyFallback() bool {
 
 // PoliciesEnvelope is the structured policy + proxy payload passed from Kotlin to Go.
 type PoliciesEnvelope struct {
+	ProxyIPv4Only           bool                     `json:"proxyIPv4Only,omitempty"`
 	FallbackWaitSec         int                      `json:"fallbackWaitSec"`
 	ProbeEpoch              int64                    `json:"probeEpoch"`
 	LanBypass               bool                     `json:"lanBypass"`
@@ -126,6 +127,7 @@ type PoliciesEnvelope struct {
 }
 
 type RouteDecision struct {
+	ProxyIPv4Only  bool
 	fallbackDemand *groupDemand
 	activity       *atomic.Int64
 	revoked        *atomic.Bool
@@ -147,6 +149,7 @@ type RouteDecision struct {
 }
 
 type TrackedConn struct {
+	dns         bool
 	IsLanBypass bool
 	ID          uint64
 	StackID     uint64
@@ -203,14 +206,17 @@ type EngineStats struct {
 	DnsWifiCount       int64                          `json:"dnsWifiCount"`
 	DnsCellCount       int64                          `json:"dnsCellCount"`
 	UidStats           map[string]UidTrafficStats     `json:"uidStats"`
+	ManualResults      map[string]ProxyHealthSnapshot `json:"manualResults,omitempty"`
 	NodeHealth         map[string]ProxyHealthSnapshot `json:"nodeHealth"`
 	RecentEvents       []RouteEvent                   `json:"recentEvents"`
 }
 
 type Router struct {
+	proxyIPv4Only        bool
 	recheckFactory       func(NetKind, PhysicalNet) PhysicalDialer
 	groupActivity        map[string]*atomic.Int64
 	activeProbes         atomic.Int64
+	manualResults        map[string]ProxyHealthSnapshot
 	probeEpoch           int64
 	probeCancel          context.CancelFunc
 	mu                   sync.RWMutex
@@ -527,6 +533,7 @@ func (r *Router) UpdateNetworks(ns NetworkState) {
 		if r.probeCancel != nil {
 			r.probeCancel()
 		}
+		r.manualResults = nil
 		r.resetNetworksLocked(r.nets, ns)
 	}
 	old := r.nets
@@ -655,7 +662,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 				changedNodes[id] = true
 			}
 		}
-		proxyDnsChanged := !stringSlicesEqual(oldProxyDns, env.ProxyDns)
+		proxyDnsChanged := r.proxyIPv4Only != env.ProxyIPv4Only || !stringSlicesEqual(oldProxyDns, env.ProxyDns)
 		lanBypassChanged := oldLanBypass != env.LanBypass
 		proxyToggled := oldProxyEnabled != env.ProxyFeatureEnabled
 
@@ -684,6 +691,7 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 		r.lanBypass = env.LanBypass
 		r.disableRecoveryReset = env.ResetFallbackOnRecovery != nil && !*env.ResetFallbackOnRecovery
 		r.proxyFeatureEnabled = env.ProxyFeatureEnabled
+		r.proxyIPv4Only = env.ProxyIPv4Only
 		r.proxyDns = append([]string(nil), env.ProxyDns...)
 		r.outbounds = newOutbounds
 		r.outboundGens = newOutboundGens
@@ -715,6 +723,8 @@ func (r *Router) UpdatePoliciesJSON(raw string) {
 			r.connMu.Unlock()
 		}
 		r.health.mu.Lock()
+		r.health.proxyIPv4Only = env.ProxyIPv4Only
+		r.health.probeAddressBlocked = env.ProxyIPv4Only && ipv6ProbeAddress(env.ProbeURL)
 		r.health.fallbackWait = time.Duration(max(0, min(86400, env.FallbackWaitSec))) * time.Second
 		r.health.mu.Unlock()
 		SetProbeURL(env.ProbeURL)
@@ -1049,6 +1059,35 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 	}
 
 	policy, dec := r.decideForFlowWithSnapshot(uid, rule, ns, lanBypass, proxyEnabled, proxyDns, outbounds, outboundGens, dstIP, dstPort, isV6)
+	if r.proxyIPv4Only && dec.Allow && dec.DnsMode == DnsOverProxy {
+		dec.ProxyIPv4Only = true
+		// Decide on the configured path first: rejecting a destination must never
+		// be interpreted as proxy failure or permission to try another network.
+		if isV6 && dstPort != 53 {
+			r.blockedFlows.Add(1)
+			r.recordUidBlocked(uid)
+			return policy, RouteDecision{RuleGen: ruleGen, Reason: "proxy_ipv6_target_disabled"}
+		}
+		if dstPort == 53 {
+			// A virtual IPv6 resolver can still carry queries to the IPv4 proxy DNS.
+			// Never substitute a public resolver for an explicit IPv6-only list.
+			dec.DnsServer = ""
+			if len(proxyDns) == 0 {
+				dec.DnsServer = pickProxyDns(nil, false)
+			}
+			for _, server := range proxyDns {
+				if net.ParseIP(server).To4() != nil {
+					dec.DnsServer = server
+					break
+				}
+			}
+			if dec.DnsServer == "" {
+				r.blockedFlows.Add(1)
+				r.recordUidBlocked(uid)
+				return policy, RouteDecision{RuleGen: ruleGen, Reason: "proxy_dns_no_ipv4"}
+			}
+		}
+	}
 	dec.RuleGen = ruleGen
 	dec.IsV6 = isV6
 	dec.VirtualDNS = isVirtualTunDns(dstIP, dstPort)
@@ -1097,7 +1136,7 @@ func (r *Router) decideForFlowWithSnapshot(
 	otherFamilyOK := (virtualDns && physHasAnyIP(ns.Other)) || supportsFamily(ns.Other, isV6)
 
 	// Optional LAN bypass: strictly ONLY for policies that permit Wi-Fi, NEVER for BLOCK_ALL or CELLULAR_ONLY.
-	if !virtualDns && lanBypass && dstIP != nil && isLanIP(dstIP) && wifiFamilyOK {
+	if !virtualDns && dstPort != 53 && dstPort != 853 && lanBypass && dstIP != nil && isLanIP(dstIP) && wifiFamilyOK {
 		switch policy {
 		case PolicyWifiOnly, PolicyWifiFirst, PolicyCellularFirst, PolicySystemDefault:
 			r.recordUidExit(uid, string(KindWifi))
@@ -1302,7 +1341,7 @@ func (r *Router) TrackConnIfCurrent(
 	}
 	r.nextConnID++
 	id := r.nextConnID
-	r.conns[id] = &TrackedConn{IsLanBypass: dec.IsLanBypass,
+	r.conns[id] = &TrackedConn{dns: protoLabel == "DNS", IsLanBypass: dec.IsLanBypass,
 		ID:         id,
 		StackID:    stackID,
 		UID:        uid,
@@ -1445,7 +1484,7 @@ func (r *Router) reconcileRoutes(kind NetKind, nodeID string, onlyIllegal bool, 
 		return 0
 	}
 
-	retired := r.retireLocked(func(k routeKey) bool {
+	retired := r.retireMatchingLocked(func(k routeKey, established bool) bool {
 		rule, ok := r.rules[k.uid]
 		if !ok || k.gen != r.uidRuleGens[k.uid] || k.lan || (rule.Policy != priorityPolicy && (nodeID == "" || rule.Policy != onlyPolicy)) {
 			return false
@@ -1463,7 +1502,19 @@ func (r *Router) reconcileRoutes(kind NetKind, nodeID string, onlyIllegal bool, 
 				return !onlyIllegal && !r.disableRecoveryReset
 			}
 			// The recovery preference never authorizes a now-forbidden fallback.
-			return preferred.physUp && (!preferred.proxyFailed || !rule.AllowProxyFallback() || r.waiting(kind, ref, r.outbounds))
+			if !preferred.physUp {
+				return false
+			}
+			if !preferred.proxyFailed || !rule.AllowProxyFallback() {
+				return true
+			}
+			if !r.waiting(kind, ref, r.outbounds) {
+				return false
+			}
+			// Only grandfather registered data flows during validation of a real path.
+			return !established || !slices.ContainsFunc(ref.NodeIDs, func(id string) bool {
+				return r.outbounds["node:"+id] != nil && proxyReachable(r.nodeConfigs[id].Host, phys)
+			})
 		}
 		recovered := slices.Index(ref.NodeIDs, nodeID)
 		if ref.Type != OutboundTypeProxy || recovered < 0 {
@@ -1651,13 +1702,14 @@ func (r *Router) StatsJSON() string {
 	r.uidStatsMu.Unlock()
 
 	r.mu.RLock()
+	measured := r.manualResults
 	count := len(r.nodeConfigs)
 	activity := make(map[string]int64, len(r.groupActivity))
 	for key, counter := range r.groupActivity {
 		activity[key] = counter.Load()
 	}
 	r.mu.RUnlock()
-	stats := EngineStats{GroupActivity: activity,
+	stats := EngineStats{GroupActivity: activity, ManualResults: measured,
 		ProxyOutboundCount: count,
 		ActiveProbes:       r.activeProbes.Load(),
 		Running:            r.running.Load(),
