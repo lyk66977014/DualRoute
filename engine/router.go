@@ -127,6 +127,7 @@ type PoliciesEnvelope struct {
 }
 
 type RouteDecision struct {
+	trace          *diagFlow
 	ProxyIPv4Only  bool
 	fallbackDemand *groupDemand
 	activity       *atomic.Int64
@@ -1035,6 +1036,16 @@ func (r *Router) DecideForTarget(uid int, dstIP net.IP, isV6 bool) (int, RouteDe
 //     NEVER leaks/falls back to the secondary physical network (e.g., IPv6 on IPv4-only roaming SIM
 //     must NEVER fall back to domestic dual-stack Wi-Fi).
 func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (int, RouteDecision) {
+	return r.decideProtocol(uid, dstIP, dstPort, isV6, "IP")
+}
+func (r *Router) decideProtocol(uid int, dstIP net.IP, dstPort int, isV6 bool, proto string) (selected int, result RouteDecision) {
+	m := activeDiag()
+	if uid <= 0 && m != nil {
+		defer func() {
+			result.trace = m.decision(uid, selected, proto, dstIP, dstPort, isV6, AppPolicyRule{}, NetworkState{}, result, false)
+		}()
+	}
+
 	if uid <= 0 {
 		r.uidUnresolved.Add(1)
 		r.blockedFlows.Add(1)
@@ -1051,6 +1062,11 @@ func (r *Router) DecideForFlow(uid int, dstIP net.IP, dstPort int, isV6 bool) (i
 	outbounds := r.outbounds
 	outboundGens := r.outboundGens
 	defer r.mu.RUnlock()
+	if m != nil {
+		defer func() {
+			result.trace = m.decision(uid, selected, proto, dstIP, dstPort, isV6, rule, ns, result, r.proxyIPv4Only)
+		}()
+	}
 
 	if !found {
 		r.blockedFlows.Add(1)

@@ -13,22 +13,23 @@ import (
 	"testing"
 	"time"
 
-	xcore "github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
+	xcore "github.com/xtls/xray-core/core"
 )
 
 type countingPhysDialer struct {
 	kind     NetKind
 	handle   uint64
+	seenFlow atomic.Uint64
 	tcpDials atomic.Int64
 	udpBinds atomic.Int64
 }
 
-func (c *countingPhysDialer) NetKind() NetKind   { return c.kind }
-func (c *countingPhysDialer) NetHandle() uint64  { return c.handle }
+func (c *countingPhysDialer) NetKind() NetKind     { return c.kind }
+func (c *countingPhysDialer) NetHandle() uint64    { return c.handle }
 func (c *countingPhysDialer) DnsServers() []string { return []string{"1.1.1.1"} }
-func (c *countingPhysDialer) HasV4() bool        { return true }
-func (c *countingPhysDialer) HasV6() bool        { return true }
+func (c *countingPhysDialer) HasV4() bool          { return true }
+func (c *countingPhysDialer) HasV6() bool          { return true }
 func (c *countingPhysDialer) ResolveIP(_ context.Context, host string, _ bool) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
@@ -36,6 +37,9 @@ func (c *countingPhysDialer) ResolveIP(_ context.Context, host string, _ bool) (
 	return []net.IP{net.ParseIP("127.0.0.1")}, nil
 }
 func (c *countingPhysDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if f, _ := ctx.Value(diagKey{}).(*diagFlow); f != nil {
+		c.seenFlow.Store(uint64(f.base.Flow))
+	}
 	c.tcpDials.Add(1)
 	var d net.Dialer
 	return d.DialContext(ctx, network, addr)
@@ -246,6 +250,7 @@ func TestXrayShadowsocksEndToEndViaPhysicalDialer(t *testing.T) {
 	defer ob.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx = (&diagFlow{base: diagEvent{Flow: 123}}).ctx(ctx)
 	conn, err := ob.DialTCP(ctx, wifiPhys, TargetAddr{
 		IP:   net.ParseIP("127.0.0.1"),
 		Port: uint16(echoAddr.Port),
@@ -267,6 +272,9 @@ func TestXrayShadowsocksEndToEndViaPhysicalDialer(t *testing.T) {
 	}
 	if string(buf) != string(payload) {
 		t.Fatalf("echo mismatch: got %q want %q", buf, payload)
+	}
+	if wifiPhys.seenFlow.Load() != 123 {
+		t.Error("missing trace at physical dial")
 	}
 	if wifiPhys.tcpDials.Load() == 0 {
 		t.Fatalf("expected XrayOutbound to dial strictly through wifiPhys PhysicalDialer")

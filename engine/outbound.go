@@ -236,7 +236,7 @@ func resolveViaPhysicalDialer(ctx context.Context, phys PhysicalDialer, host str
 				} else if !phys.HasV4() {
 					continue
 				}
-				c, err := phys.DialContext(dctx, proto, net.JoinHostPort(srv, "53"))
+				c, err := phys.DialContext(diagResolver(dctx), proto, net.JoinHostPort(srv, "53"))
 				if err == nil {
 					return c, nil
 				}

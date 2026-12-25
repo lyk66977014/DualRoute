@@ -43,6 +43,7 @@ object NativeEngine {
     external fun nativeAttachCallback(callback: NativeCallback)
     external fun nativeProbeCatalog(requestJson: String)
     external fun nativeGetStatsJson(): String
+    external fun nativeDiagnostic(cmd: Int): String
 
     fun encodeDnsList(dns: List<String>): String = JSONArray(dns).toString()
 

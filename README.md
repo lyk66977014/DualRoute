@@ -1,3 +1,7 @@
+# 独立诊断版
+
+[使用说明](DIAGNOSTIC.md) · [标准版源码](https://github.com/lyk66977014/DualRoute/tree/v0.8.8-beta)
+
 # DualRoute（双网路由）
 
 免 Root、原生 Android（Kotlin / Jetpack Compose / Material 3）+ Go `gVisor` 直拨路由引擎的分应用双物理网络路由器，专为 **「国内 Wi-Fi + 境外漫游移动数据 + 可选独立代理」三通道并行** 场景设计。
@@ -106,7 +110,7 @@ Pop-Location
 ```
 
 ### 4. 本地 Release 签名配置（可选）
-如需使用自定义 Release 签名密钥，可在 `%USERPROFILE%\.dualroute-signing\signing.properties`（不纳入版本控制）配置：
+如需使用自定义 Release 签名密钥，可在 `%USERPROFILE%\.dualroute-diagnostic-signing\signing.properties`（不纳入版本控制）配置：
 ```properties
 storeFile=C:/path/to/your-release.jks
 storePassword=...

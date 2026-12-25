@@ -2505,6 +2505,7 @@ private fun LogsScreen(uidToLabel: Map<Int, String>) {
     }
 
     Column(Modifier.fillMaxSize()) {
+        DiagnosticPanel()
         SlidingChoices(LogFilterMode.entries.map { it.labelZh }, filterMode.ordinal,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             filterMode = LogFilterMode.entries[it]

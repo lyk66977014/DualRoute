@@ -30,7 +30,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="双网路由"
+        android:label="双网路由·诊断"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.DualRoute">
@@ -63,7 +63,7 @@
             android:name=".vpn.DualRouteTileService"
             android:exported="true"
             android:icon="@drawable/ic_tile_dualroute_on"
-            android:label="双网路由"
+            android:label="双网路由·诊断"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
@@ -102,7 +102,7 @@
         <activity
             android:name=".widget.DualRouteWidgetConfigActivity"
             android:exported="true"
-            android:label="配置双网路由小组件"
+            android:label="配置双网路由·诊断小组件"
             android:theme="@style/Theme.DualRoute">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />

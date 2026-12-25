@@ -111,7 +111,11 @@ func (ts *TunStack) serveProxyDNSTCP(ctx context.Context, c net.Conn, uid, pol i
 	}
 }
 
-func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecision, query []byte) []byte {
+func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecision, query []byte) (replyOut []byte) {
+	path := "unresolved"
+	if d.trace != nil {
+		defer func() { d.trace.dns(query, replyOut, path) }()
+	}
 	r := ts.router
 	if len(query) < 12 || query[2]&0x80 != 0 || !r.decisionCurrent(uid, d) {
 		return nil
@@ -131,6 +135,7 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 	if typ, ok := extractDnsFirstQType(query); ok && ((d.ProxyIPv4Only && typ == dnsTypeAAAA) || (d.DnsMode == DnsPhysicalDirect && shouldSuppressDirectDnsQType(d.PhysNet, typ))) {
 		if reply, ok := buildEmptyDnsNoError(query); ok {
 			r.AddBytesForUID(uid, d.Kind, int64(len(reply)))
+			path = "suppressed"
 			return reply
 		}
 	}
@@ -138,6 +143,7 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 	var resp []byte
 	reason := d.Reason
 	if d.DnsMode == DnsOverProxy {
+		path = "proxy_exchange_or_join"
 		var hit bool
 		resp, hit = ts.dnsCache.exchange(ctx, r, &ts.dnsFlights, uid, policy, d, query, func(work context.Context, query []byte) []byte {
 			dial, id, ok := r.beginStackDial(ts.stackID, work, uid, policy, d, "DNS", target)
@@ -146,7 +152,7 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 			}
 			watch := r.watch(work, uid, d, phys, out, ts.physProvider)
 			defer watch.close()
-			answer, err := exchangeDnsOverProxyTCPTracked(dial, r, ts.stackID, uid, policy, d, out, phys, d.DnsServer, query, nil)
+			answer, err := exchangeDnsOverProxyTCPTracked(d.trace.ctx(dial), r, ts.stackID, uid, policy, d, out, phys, d.DnsServer, query, nil)
 			r.EndFlowDial(id)
 			if work.Err() != nil || !r.decisionCurrent(uid, d) || errors.Is(err, ErrDnsFlowStale) {
 				return nil
@@ -173,6 +179,7 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 			return nil
 		}
 		if hit {
+			path = "cache"
 			reason += "_dns_cache"
 		} else {
 			reason += "_dns_tcp"
@@ -187,7 +194,8 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 			r.EndFlowDial(id)
 			return nil
 		}
-		conn, err := out.DialUDP(dial, phys, TargetAddr{IP: ip, Port: 53, IsV6: ip.To4() == nil})
+		path = "physical"
+		conn, err := out.DialUDP(d.trace.ctx(dial), phys, TargetAddr{IP: ip, Port: 53, IsV6: ip.To4() == nil})
 		r.EndFlowDial(id)
 		if err != nil {
 			r.RecordEvent("DNS", uid, policy, target, "ERR", "direct_dns_dial_failed")

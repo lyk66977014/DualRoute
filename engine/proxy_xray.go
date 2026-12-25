@@ -54,6 +54,7 @@ import (
 type xrayPhysicalSystemDialer struct {
 	mu      sync.RWMutex
 	dialers map[string]PhysicalDialer
+	servers map[string]diagServer
 }
 
 var (
@@ -70,15 +71,22 @@ func ensureXraySystemDialerInstalled() {
 	})
 }
 
-func (d *xrayPhysicalSystemDialer) register(token string, phys PhysicalDialer) {
+func (d *xrayPhysicalSystemDialer) register(token string, phys PhysicalDialer, cfg ...diagServer) {
 	d.mu.Lock()
 	d.dialers[token] = phys
+	if len(cfg) > 0 {
+		if d.servers == nil {
+			d.servers = make(map[string]diagServer)
+		}
+		d.servers[token] = cfg[0]
+	}
 	d.mu.Unlock()
 }
 
 func (d *xrayPhysicalSystemDialer) unregister(token string) {
 	d.mu.Lock()
 	delete(d.dialers, token)
+	delete(d.servers, token)
 	d.mu.Unlock()
 }
 
@@ -131,6 +139,16 @@ func (d *xrayPhysicalSystemDialer) Dial(
 	}
 
 	port := int(dest.Port)
+	if activeDiag() != nil {
+		d.mu.RLock()
+		cfg := d.servers[sockopt.Interface]
+		d.mu.RUnlock()
+		host := resolvedIP.String()
+		if dest.Address.Family().IsDomain() {
+			host = dest.Address.Domain()
+		}
+		ctx = diagServerCtx(ctx, cfg, host, port, resolvedIP)
+	}
 	if dest.Network == xnet.Network_UDP {
 		udpNet := "udp4"
 		if tcpNet == "tcp6" {
@@ -225,7 +243,7 @@ func (x *XrayOutbound) getOrStartInstance(phys PhysicalDialer) (*xcore.Instance,
 	// A short-lived test and a newly applied binding can overlap during a reload.
 	// Their teardown must never unregister each other's physical dialer.
 	token := fmt.Sprintf("dr:%s:%d:%d", kind, handle, xraySlotSequence.Add(1))
-	xrayDialerInst.register(token, phys)
+	xrayDialerInst.register(token, phys, diagServer{x.cfg.Host, x.cfg.Port, x.cfg.ID})
 
 	cfgBytes, err := buildXrayClientConfigJSON(x.cfg, token)
 	if err != nil {
@@ -300,7 +318,7 @@ func (x *XrayOutbound) DialTCP(ctx context.Context, phys PhysicalDialer, target 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	streamCtx, streamCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(diagStreamRoot(ctx))
 	stop := context.AfterFunc(ctx, streamCancel)
 	conn, err := xcore.Dial(streamCtx, inst, toXrayDest(xnet.Network_TCP, target))
 	if !stop() || ctx.Err() != nil {
@@ -331,7 +349,7 @@ func (x *XrayOutbound) DialUDP(ctx context.Context, phys PhysicalDialer, target 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	streamCtx, streamCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(diagStreamRoot(ctx))
 	stop := context.AfterFunc(ctx, streamCancel)
 	conn, err := xcore.Dial(streamCtx, inst, toXrayDest(xnet.Network_UDP, target))
 	if !stop() || ctx.Err() != nil {

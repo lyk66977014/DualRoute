@@ -81,7 +81,9 @@ type proxyExitInfo struct {
 	hasV6    bool
 }
 
-func fetchCloudflareTraceViaOutbound(ctx context.Context, phys PhysicalDialer, ob Outbound, isV6 bool) (string, string, bool) {
+func fetchCloudflareTraceViaOutbound(ctx context.Context, phys PhysicalDialer, ob Outbound, isV6 bool) (resultIP string, resultLoc string, resultOK bool) {
+	ctx = diagPurpose(ctx, "exit_probe", ob)
+	defer func() { diagExit(ctx, phys, ob, resultIP, isV6) }()
 	ipStr := "1.1.1.1"
 	hostHdr := "1.1.1.1"
 	timeout := 5000 * time.Millisecond
@@ -303,7 +305,7 @@ func (m *PathHealthMonitor) runConfirmProbe(ctx context.Context,
 	expected *healthEntry,
 ) {
 	t0 := time.Now()
-	err := ob.Probe(ctx, phys)
+	err := ob.Probe(diagPurpose(ctx, "health_confirm", ob), phys)
 	rtt := time.Since(t0).Milliseconds()
 	nowMs := time.Now().UnixMilli()
 
@@ -342,6 +344,13 @@ func (m *PathHealthMonitor) runConfirmProbe(ctx context.Context,
 }
 
 func (m *PathHealthMonitor) changed(k PathHealthKey, e *healthEntry, healthy bool) {
+	if sess := activeDiag(); sess != nil {
+		phase := "unhealthy"
+		if healthy {
+			phase = "recovered"
+		}
+		sess.push(diagEvent{Phase: phase, Network: k.Kind, Node: sess.token(k.NodeID)})
+	}
 	if m.notify != nil {
 		m.notify(k, e, healthy)
 		return
@@ -371,7 +380,7 @@ func (m *PathHealthMonitor) recoveryProbe(ctx context.Context, ob Outbound, phys
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return ob.Probe(ctx, phys)
+	return ob.Probe(diagPurpose(ctx, "health_recovery", ob), phys)
 }
 
 func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey, ob Outbound,
@@ -539,7 +548,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 	expected.probing = true
 	m.mu.Unlock()
 	t0 := time.Now()
-	err := ob.Probe(ctx, phys)
+	err := ob.Probe(diagPurpose(ctx, "node_probe", ob), phys)
 	if err == nil && reconfirm {
 		select {
 		case <-ctx.Done():
@@ -547,7 +556,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 		case <-time.After(m.stabilizeDuration):
 			if current, ok := physProvider(kind); ok && current.NetHandle() == phys.NetHandle() {
 				t0 = time.Now()
-				err = ob.Probe(ctx, current)
+				err = ob.Probe(diagPurpose(ctx, "node_probe", ob), current)
 			} else {
 				err = context.Canceled
 			}

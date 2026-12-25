@@ -8,7 +8,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val signingPropsFile = File(System.getProperty("user.home"), ".dualroute-signing/signing.properties")
+val signingPropsFile = File(System.getProperty("user.home"), ".dualroute-diagnostic-signing/signing.properties")
 val useDebugSign = (project.findProperty("useDebugSign") as? String)?.equals("true", ignoreCase = true) == true
 val releaseSigningProps = Properties().apply {
     if (!useDebugSign && signingPropsFile.isFile) {
@@ -24,11 +24,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.dualroute.app"
+        applicationId = "com.dualroute.app.diagnostic"
         minSdk = 33
         targetSdk = 36
         versionCode = 16
-        versionName = "0.8.8-beta"
+        versionName = "0.8.8-beta-diag"
 
         val arm64Only = (project.findProperty("arm64Only") as? String)?.equals("true", ignoreCase = true) == true
         ndk {

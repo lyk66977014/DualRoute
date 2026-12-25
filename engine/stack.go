@@ -213,6 +213,7 @@ func (ts *TunStack) readTunLoop(ctx context.Context, mtu int) {
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(buf[:n]),
 		})
+		diagPacket(buf[:n], false)
 		ts.ep.InjectInbound(proto, pkt)
 		pkt.DecRef()
 	}
@@ -226,7 +227,10 @@ func (ts *TunStack) writeTunLoop(ctx context.Context) {
 			return
 		}
 		view := pkt.ToView()
-		_, err := ts.tunFd.Write(view.AsSlice())
+		nw, err := ts.tunFd.Write(view.AsSlice())
+		if nw > 0 {
+			diagPacket(view.AsSlice()[:nw], true)
+		}
 		view.Release()
 		pkt.DecRef()
 		if err != nil && ctx.Err() == nil {
@@ -243,10 +247,12 @@ func (ts *TunStack) lookupUid(proto int, srcIP string, srcPort int, dstIP string
 		lookup = resolveOwnerUid
 	}
 	uid := lookup(proto, srcIP, srcPort, dstIP, dstPort)
-	if uid <= 0 {
+	retry := uid <= 0
+	if retry {
 		time.Sleep(2 * time.Millisecond)
 		uid = lookup(proto, srcIP, srcPort, dstIP, dstPort)
 	}
+	diagIngress(uid, proto, dstIP, dstPort, retry)
 	return uid
 }
 
@@ -274,7 +280,7 @@ func (ts *TunStack) installForwarders(ctx context.Context) {
 		}
 
 		uid := ts.lookupUid(syscall.IPPROTO_TCP, srcIP, srcPort, dstIP, dstPort)
-		policy, dec := ts.router.DecideForFlow(uid, net.ParseIP(dstIP), dstPort, isV6)
+		policy, dec := ts.router.decideProtocol(uid, net.ParseIP(dstIP), dstPort, isV6, "TCP")
 
 		targetStr := net.JoinHostPort(dstIP, strconv.Itoa(dstPort))
 		if !dec.Allow {
@@ -312,7 +318,7 @@ func (ts *TunStack) installForwarders(ctx context.Context) {
 		isV6 := id.LocalAddress.Len() == header.IPv6AddressSize
 
 		uid := ts.lookupUid(syscall.IPPROTO_UDP, srcIP, srcPort, dstIP, dstPort)
-		policy, dec := ts.router.DecideForFlow(uid, net.ParseIP(dstIP), dstPort, isV6)
+		policy, dec := ts.router.decideProtocol(uid, net.ParseIP(dstIP), dstPort, isV6, "UDP")
 
 		targetStr := net.JoinHostPort(dstIP, strconv.Itoa(dstPort))
 		if !dec.Allow {
@@ -374,6 +380,7 @@ func (ts *TunStack) handleTCP(
 	ts.router.activeTcp.Add(1)
 	defer ts.router.activeTcp.Add(-1)
 	defer client.Close()
+	defer dec.trace.note("end")
 	if dstPort == 53 && dec.DnsMode == DnsOverProxy {
 		ts.serveProxyDNSTCP(ctx, client, uid, policy, dec, dstIP)
 		return
@@ -415,7 +422,8 @@ func (ts *TunStack) handleTCP(
 	}
 	watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
 	defer watch.close()
-	upstream, err := outbound.DialTCP(dialCtx, phys, target)
+	upstream, err := outbound.DialTCP(dec.trace.ctx(dialCtx), phys, target)
+	dec.trace.dial(err)
 	ts.router.EndFlowDial(dialID)
 	dialTimeoutCancel()
 	if err != nil {
@@ -458,6 +466,9 @@ func (ts *TunStack) handleTCP(
 			if n > 0 {
 				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				if dec.trace != nil {
+					dec.trace.count(int64(n), true)
+				}
 				watch.sentBytes()
 				if firstWrite {
 					if !ts.router.decisionCurrent(uid, dec) {
@@ -496,6 +507,9 @@ func (ts *TunStack) handleTCP(
 			if n > 0 {
 				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				if dec.trace != nil {
+					dec.trace.count(int64(n), false)
+				}
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break
 				}
@@ -524,6 +538,7 @@ func (ts *TunStack) handleUDP(
 	ts.router.activeUdp.Add(1)
 	defer ts.router.activeUdp.Add(-1)
 	defer client.Close()
+	defer dec.trace.note("end")
 
 	if dstPort == 53 && dec.DnsServer != "" && (dec.DnsMode == DnsOverProxy || dec.DnsMode == DnsPhysicalDirect) {
 		ts.serveDatagrams(ctx, client, uid, policy, dec, dstIP)
@@ -572,7 +587,8 @@ func (ts *TunStack) handleUDP(
 	}
 	watch := ts.router.watch(ctx, uid, dec, phys, outbound, ts.physProvider)
 	defer watch.close()
-	upstream, err := outbound.DialUDP(dialCtx, phys, target)
+	upstream, err := outbound.DialUDP(dec.trace.ctx(dialCtx), phys, target)
+	dec.trace.dial(err)
 	ts.router.EndFlowDial(dialID)
 	if err != nil {
 		if !ts.router.decisionCurrent(uid, dec) {
@@ -624,6 +640,9 @@ func (ts *TunStack) handleUDP(
 			if n > 0 {
 				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				if dec.trace != nil {
+					dec.trace.count(int64(n), true)
+				}
 				watch.sentBytes()
 				if firstWrite {
 					if !ts.router.decisionCurrent(uid, dec) {
@@ -662,6 +681,9 @@ func (ts *TunStack) handleUDP(
 			if n > 0 {
 				dec.fallbackDemand.touch()
 				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				if dec.trace != nil {
+					dec.trace.count(int64(n), false)
+				}
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break
 				}
