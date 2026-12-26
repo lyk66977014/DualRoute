@@ -81,6 +81,7 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), scopedProbeURL{}, req.URL))
 	r.probeCancel = cancel
 	ns, obs, configs := r.nets, r.outbounds, r.nodeConfigs
+	only4 := r.proxyIPv4Only
 	paths := boundPaths(r.rules)
 	monitor := r.health
 	if req.Manual {
@@ -95,7 +96,7 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 	r.mu.Unlock()
 	defer cancel()
 	provider := func(k NetKind) (PhysicalDialer, bool) {
-		p, ok := r.PhysicalNetForKind(k)
+		p, ok := r.proxyNetForKind(k)
 		if !ok {
 			return nil, false
 		}
@@ -131,7 +132,7 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 			if kind == KindCellular {
 				pn = ns.Cellular
 			}
-			if pn.Handle == 0 {
+			if pn.Handle == 0 || (only4 && !pn.HasV4) || proxyRestricted(cfg.Host, only4) {
 				continue
 			}
 			bound := paths[PathHealthKey{Kind: kind, NodeID: cfg.ID}]
@@ -168,7 +169,7 @@ func (r *Router) probeCatalog(req catalogProbe, factory func(NetKind, PhysicalNe
 					}
 					defer ob.Close()
 				}
-				monitor.probeContext(ctx, k, c.ID, factory(k, p), ob, provider, b, !req.Wifi && !req.Cellular)
+				monitor.probeContext(ctx, k, c.ID, factory(k, proxyTransport(p, only4)), ob, provider, b, !req.Wifi && !req.Cellular)
 			}(cfg, kind, pn, bound)
 		}
 	}

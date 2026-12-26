@@ -328,6 +328,10 @@ data class ProxyHealthUi(
     val status: String,
     val latencyMs: Long = 0,
     val lastError: String = "",
+    val probeSource: String = "",
+    val latencyAt: Long = 0,
+    val exitState: String = "",
+    val exitAt: Long = 0,
     val lastCheckedAt: Long = 0,
     val exitIpv4: String = "",
     val exitIpv6: String = "",
@@ -351,9 +355,49 @@ val URL_TEST_URL_PRESETS = listOf(
 )
 val URL_TEST_INTERVAL_OPTIONS = listOf("3 分钟" to 180, "5 分钟" to 300, "10 分钟" to 600)
 
+internal fun proxyRestriction(host: String, enabled: Boolean): String? = when {
+    ':' in host && '%' in host -> "不支持作用域地址"
+    needsProxyV6(host, enabled) -> "需要 IPv6"
+    else -> null
+}
+
+internal fun groupAvailability(hosts: List<String>, enabled: Boolean): String? {
+    val reasons = hosts.mapNotNull { proxyRestriction(it, enabled) }
+    if (reasons.isEmpty()) return null
+    val prefix = if (hosts.size == reasons.size) "全部跳过" else "已跳过"
+    val kind = if (reasons.all { it == "需要 IPv6" }) "需要 IPv6 的" else "不兼容"
+    return "$prefix ${reasons.size} 个${kind}节点"
+}
+
+internal fun groupPickerSubtitle(group: ProxyGroupConfig, nodes: List<ProxyNodeConfig>, enabled: Boolean): String {
+    val ids = resolveGroupNodeIds(group, nodes).toSet()
+    val warning = groupAvailability(nodes.filter { it.id in ids }.map { it.host }, enabled)
+    return listOfNotNull(group.mode.labelZh, warning).joinToString(" · ")
+}
+
+internal fun needsProxyV6(host: String, enabled: Boolean): Boolean {
+    if (enabled || ':' !in host) return false
+    val literal = host.trim().removeSurrounding("[", "]").substringBefore('%')
+    // A colon is mandatory, so no hostname resolution is necessary.
+    return literal.all { it in "0123456789abcdefABCDEF:." } &&
+        runCatching { java.net.InetAddress.getByName(literal) is java.net.Inet6Address }.getOrDefault(false)
+}
+
+internal fun confirmProxyV6(current: Boolean, requested: Boolean, locked: Boolean) =
+    !current && requested && !locked
+
+internal fun incompatibleProbe(url: String, enabled: Boolean) =
+    // Match Go's URL hostname check even for IPv4-mapped IPv6 literals.
+    !enabled && runCatching { java.net.URI(url).host?.contains(':') == true }.getOrDefault(false)
+
+private fun scopedHost(host: String?) = host != null && ':' in host && '%' in host
+
+internal fun scopedProbeUrl(url: String) =
+    runCatching { scopedHost(java.net.URI(url).host) }.getOrDefault(false)
+
 fun validProbeUrl(value: String) = runCatching {
     val uri = java.net.URI(value)
-    uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() &&
+    uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() && !scopedHost(uri.host) &&
         uri.userInfo == null && uri.fragment == null && (uri.port == -1 || uri.port in 1..65535)
 }.getOrDefault(false)
 
@@ -631,6 +675,8 @@ data class PhysicalNetworkInfo(
     val v4Reachable: Boolean? = null,
     val v6Reachable: Boolean? = null,
     val dnsServers: List<String> = emptyList(),
+    val linkSample: LinkSample? = null,
+    val checkingLink: Boolean = false,
     val validatedBySystem: Boolean = false,
     val validatedByProbe: Boolean = false,
     val interfaceName: String = "",
@@ -642,8 +688,8 @@ data class PhysicalNetworkInfo(
 ) {
     val isReady: Boolean get() = state == PhysicalLinkState.READY && handle != 0L && (hasV4 || hasV6)
 
-    val effectiveHasV4: Boolean get() = v4Reachable ?: hasV4
-    val effectiveHasV6: Boolean get() = v6Reachable ?: hasV6
+    val effectiveHasV4: Boolean get() = hasV4
+    val effectiveHasV6: Boolean get() = hasV6
 
     fun carrierBadgeZh(): String {
         val simIso = simCountryIso.trim().uppercase()
@@ -691,6 +737,12 @@ data class UidTrafficStatsUi(
     val cellularBytes: Long = 0,
     val blockedFlows: Long = 0,
     val lastExit: String = "",
+    val lastExitAt: Long = 0,
+    val lastBlockReason: String = "",
+    val lastBlockProto: String = "",
+    val lastBlockIsV6: Boolean = false,
+    val lastBlockPort: Int = 0,
+    val lastBlockAt: Long = 0,
 )
 
 data class EngineStatsUi(
@@ -706,20 +758,32 @@ data class EngineStatsUi(
     val groupActivity: Map<String, Long> = emptyMap(),
     val uidStats: Map<Int, UidTrafficStatsUi> = emptyMap(),
     val nodeHealth: Map<String, ProxyHealthUi> = emptyMap(),
+    val proxyExits: Map<String, ProxyHealthUi> = emptyMap(),
     val manualResults: Map<String, ProxyHealthUi> = emptyMap(),
     val recentEvents: List<RouteEventUi> = emptyList(),
 ) {
     /** UI only. Routing and URLTest must always read nodeHealth directly. */
     fun displayHealth(): Map<String, ProxyHealthUi> {
-        if (manualResults.isEmpty()) return nodeHealth
+        if (manualResults.isEmpty() && proxyExits.isEmpty()) return nodeHealth
         val shown = nodeHealth.toMutableMap()
         for ((key, sample) in manualResults) {
             val live = nodeHealth[key]
-            if (live != null && (live.status != "HEALTHY" || sample.lastCheckedAt < live.lastCheckedAt)) continue
+            if (live != null && (live.status != "HEALTHY" ||
+                    (if (sample.status == "HEALTHY") sample.latencyAt else sample.lastCheckedAt) < live.latencyAt)) continue
             shown[key] = when {
                 sample.status != "HEALTHY" && live != null -> live.copy(manualFailed = true)
                 else -> sample.copy(manualSample = true)
             }
+        }
+        for ((key, exit) in proxyExits) {
+            val sample = shown[key] ?: exit.copy(status = "UNKNOWN")
+            val latest = manualResults[key]?.takeIf { it.exitAt > exit.exitAt } ?: exit
+            shown[key] = sample.copy(
+                exitState = latest.exitState.ifEmpty { if (latest.exitChecked) "ok" else "failed" },
+                exitAt = latest.exitAt, exitChecked = latest.exitChecked,
+                exitIpv4 = latest.exitIpv4, exitIpv6 = latest.exitIpv6, exitLoc = latest.exitLoc,
+                hasV4 = latest.hasV4, hasV6 = latest.hasV6,
+            )
         }
         return shown
     }

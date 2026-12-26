@@ -32,7 +32,7 @@ func (g *groupDemand) touch() {
 }
 
 // A path shared with an independent single-node binding must keep its own recovery.
-func (m *PathHealthMonitor) configureGroupsLocked(rules map[int]AppPolicyRule) {
+func (m *PathHealthMonitor) configureGroupsLocked(rules map[int]AppPolicyRule, obs map[string]Outbound, cfgs map[string]ProxyNodeConfig) {
 	previous := map[*atomic.Int64]*groupDemand{}
 	for _, list := range m.groups {
 		for _, g := range list {
@@ -55,15 +55,24 @@ func (m *PathHealthMonitor) configureGroupsLocked(rules map[int]AppPolicyRule) {
 			}
 			g := seen[ref.activity]
 			if g == nil {
-				g = &groupDemand{kind: kind, ids: ref.NodeIDs, auto: ref.AutoGroup, activity: ref.activity, sampled: ref.activity.Load()}
+				// A skipped member has no health entry. Do not mistake it for a
+				// healthy sibling or mutate the persisted policy's full membership.
+				ids := make([]string, 0, len(ref.NodeIDs))
+				for _, id := range ref.NodeIDs {
+					if obs["node:"+id] == nil || proxyRestricted(cfgs[id].Host, m.proxyIPv4Only) {
+						continue
+					}
+					ids = append(ids, id)
+				}
+				g = &groupDemand{kind: kind, ids: ids, auto: ref.AutoGroup, activity: ref.activity, sampled: ref.activity.Load()}
 				if old := previous[ref.activity]; old != nil {
 					// Preserve demand from ongoing fallback streams across URL-test reordering.
 					g = old
-					g.ids = ref.NodeIDs
+					g.ids = ids
 					g.auto = ref.AutoGroup
 				}
 				seen[ref.activity] = g
-				for _, id := range ref.NodeIDs {
+				for _, id := range ids {
 					k := PathHealthKey{kind, id}
 					m.groups[k] = append(m.groups[k], g)
 				}

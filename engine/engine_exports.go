@@ -61,10 +61,17 @@ func goStopEngine() {
 	}
 }
 
-func parseDnsList(raw string) []string {
-	var out []string
-	_ = json.Unmarshal([]byte(raw), &out)
-	return out
+func decodeLinkDNS(raw string, p *PhysicalNet) {
+	var cfg struct {
+		Explicit bool
+		Servers  []string
+	}
+	if json.Unmarshal([]byte(raw), &cfg) == nil {
+		p.Dns, p.ExplicitDNS = cfg.Servers, cfg.Explicit
+	} else if json.Unmarshal([]byte(raw), &p.Dns) != nil {
+		p.ExplicitDNS = true
+		p.Dns = nil
+	}
 }
 
 //export goUpdateNetworks
@@ -78,13 +85,11 @@ func goUpdateNetworks(
 			Handle: uint64(wifiHandle),
 			HasV4:  wifiV4 != 0,
 			HasV6:  wifiV6 != 0,
-			Dns:    parseDnsList(C.GoString(wifiDnsJson)),
 		},
 		Cellular: PhysicalNet{
 			Handle: uint64(cellHandle),
 			HasV4:  cellV4 != 0,
 			HasV6:  cellV6 != 0,
-			Dns:    parseDnsList(C.GoString(cellDnsJson)),
 		},
 		Other: PhysicalNet{
 			Handle: uint64(otherHandle),
@@ -92,6 +97,8 @@ func goUpdateNetworks(
 			HasV6:  otherV6 != 0,
 		},
 	}
+	decodeLinkDNS(C.GoString(wifiDnsJson), &ns.Wifi)
+	decodeLinkDNS(C.GoString(cellDnsJson), &ns.Cellular)
 	globalRt.UpdateNetworks(ns)
 }
 

@@ -69,7 +69,7 @@ func TestSixPolicyMatrix(t *testing.T) {
 		{"eth_only_wifi_only_strict_deny", ethOnly, 10001, false, false, KindNone},
 		{"eth_only_cell_only_strict_deny", ethOnly, 10002, false, false, KindNone},
 		{"eth_only_block_all_deny", ethOnly, 10005, false, false, KindNone},
-		{"eth_only_wifi_first_fallback_other", ethOnly, 10003, false, true, KindOther},
+		{"eth_only_wifi_first_deny", ethOnly, 10003, false, false, KindNone},
 
 		// None up
 		{"none_wifi_first", noneUp, 10003, false, false, KindNone},
@@ -153,7 +153,7 @@ func TestV3EnvelopeLanBypassAndFallbackReset(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.StatsJSON()), &stats); err != nil {
 		t.Fatalf("StatsJSON parse failed: %v", err)
 	}
-	if stats.UidStats["10002"].CellularBytes != 4096 || stats.UidStats["10002"].LastExit != "CELLULAR" {
+	if stats.UidStats["10002"].CellularBytes != 4096 || stats.UidStats["10002"].LastExit != "" {
 		t.Fatalf("unexpected uidStats for 10002: %+v", stats.UidStats["10002"])
 	}
 }

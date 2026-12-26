@@ -1,6 +1,8 @@
 package com.dualroute.app.data
 
 import android.content.Context
+import com.dualroute.app.model.LinkChecks
+import com.dualroute.app.model.LinkPair
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -32,6 +34,8 @@ import com.dualroute.app.model.*
 private val Context.policyDataStore by preferencesDataStore(name = "dualroute_prefs")
 
 data class AppSettings(
+    val links: LinkChecks = LinkChecks(),
+    val hideRecent: Boolean = false,
     val probeUrl: String = DEFAULT_URL_TEST_URL,
     val probeMinutes: Int = 5,
     val rules: Map<String, AppRoutingRule> = emptyMap(),
@@ -76,6 +80,11 @@ class PolicyStore internal constructor(
 
     private object Keys {
         val TRANSACTION = stringPreferencesKey("catalog_transaction")
+        val WIFI_MAIN = stringPreferencesKey("wifi_main_probe")
+        val WIFI_SPARE = stringPreferencesKey("wifi_spare_probe")
+        val CELL_MAIN = stringPreferencesKey("cell_main_probe")
+        val CELL_SPARE = stringPreferencesKey("cell_spare_probe")
+        val HIDE_RECENT = booleanPreferencesKey("hide_recent")
         val PROBE_URL = stringPreferencesKey("probe_url")
         val PROBE_MINUTES = intPreferencesKey("probe_minutes")
         val POLICIES_JSON = stringPreferencesKey("policies_json")
@@ -99,6 +108,11 @@ class PolicyStore internal constructor(
         val raw = prefs[Keys.POLICIES_JSON].orEmpty()
         val rules = decodeRules(raw)
         AppSettings(
+            hideRecent = prefs[Keys.HIDE_RECENT] ?: false,
+            links = LinkChecks(
+                LinkPair(prefs[Keys.WIFI_MAIN] ?: LinkChecks().wifi.main, prefs[Keys.WIFI_SPARE] ?: LinkChecks().wifi.spare),
+                LinkPair(prefs[Keys.CELL_MAIN] ?: LinkChecks().mobile.main, prefs[Keys.CELL_SPARE] ?: LinkChecks().mobile.spare),
+            ),
             probeUrl = prefs[Keys.PROBE_URL]?.takeIf(::validProbeUrl) ?: DEFAULT_URL_TEST_URL,
             probeMinutes = prefs[Keys.PROBE_MINUTES]?.takeIf { it in 1..1440 } ?: 5,
             rules = rules,
@@ -119,9 +133,20 @@ class PolicyStore internal constructor(
         )
     }
 
+    suspend fun setLinks(mobile: Boolean, pair: LinkPair) {
+        require(pair.valid)
+        editConfig {
+            it[if (mobile) Keys.CELL_MAIN else Keys.WIFI_MAIN] = pair.main
+            it[if (mobile) Keys.CELL_SPARE else Keys.WIFI_SPARE] = pair.spare
+        }
+    }
+
+    suspend fun setHideRecent(value: Boolean) = editConfig { it[Keys.HIDE_RECENT] = value }
+
     suspend fun setProbeOptions(url: String, minutes: Int) {
         require(validProbeUrl(url) && minutes in 1..1440)
         editConfig {
+            require(!incompatibleProbe(url, it[Keys.PROXY_IPV6_ENABLED] ?: false)) { "代理 IPv6 已关闭，请改用域名或 IPv4 地址" }
             it[Keys.PROBE_URL] = url
             it[Keys.PROBE_MINUTES] = minutes
         }
@@ -425,6 +450,11 @@ class PolicyStore internal constructor(
         root.put("wifiCustomDns", s.wifiCustomDns)
         root.put("cellularDnsMode", s.cellularDnsMode.key)
         root.put("cellularCustomDns", s.cellularCustomDns)
+        if (portable) {
+            root.put("wifiProbe", s.links.wifi.main).put("wifiSpare", s.links.wifi.spare)
+                .put("mobileProbe", s.links.mobile.main).put("mobileSpare", s.links.mobile.spare)
+                .put("hideRecent", s.hideRecent)
+        }
         root.put("probeMinutes", s.probeMinutes)
         // Include custom probe URLs only in complete portable backups.
         if (portable || URL_TEST_URL_PRESETS.any { it.second == s.probeUrl }) root.put("probeUrl", s.probeUrl)
@@ -574,6 +604,14 @@ class PolicyStore internal constructor(
             root.optString("probeUrl").takeIf { url -> (portable && validProbeUrl(url)) || URL_TEST_URL_PRESETS.any { it.second == url } }
                 ?.let { prefs[Keys.PROBE_URL] = it }
             // v8 exports from 0.8.7 lack this field. Full restore must not inherit a previous opt-in.
+            if (portable) {
+                val links = backupLinks(root)
+                prefs[Keys.WIFI_MAIN] = links.wifi.main
+                prefs[Keys.WIFI_SPARE] = links.wifi.spare
+                prefs[Keys.CELL_MAIN] = links.mobile.main
+                prefs[Keys.CELL_SPARE] = links.mobile.spare
+                prefs[Keys.HIDE_RECENT] = root.optBoolean("hideRecent", false)
+            }
             if (portable) prefs[Keys.PROXY_IPV6_ENABLED] = root.optBoolean("proxyIpv6Enabled", false)
             if (root.has("proxyDnsMode")) {
                 prefs[Keys.PROXY_DNS_MODE] = ProxyDnsMode.fromKey(root.optString("proxyDnsMode")).key

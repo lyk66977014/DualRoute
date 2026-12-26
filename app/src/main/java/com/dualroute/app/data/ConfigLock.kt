@@ -12,9 +12,9 @@ class DualRouteApplication : Application() {
         val prefs = getSharedPreferences("device_access", MODE_PRIVATE)
         ConfigLock.initialize(prefs.getBoolean("locked", false)) { value ->
             // Publish the change only after the device preference is durable.
-            val editor = prefs.edit()
-            editor.putBoolean("locked", value)
-            editor.commit()
+            // KTX edit(commit = true) discards the result needed by EditGate.
+            val saved = prefs.edit().putBoolean("locked", value).commit()
+            saved
         }
     }
 }

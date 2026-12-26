@@ -21,7 +21,10 @@ func (r *Router) markMissingFamiliesLocked(ns NetworkState, paths map[PathHealth
 		if k.Kind == KindCellular {
 			p = ns.Cellular
 		}
-		if !physHasAnyIP(p) || r.outbounds["node:"+k.NodeID] == nil || proxyReachable(r.nodeConfigs[k.NodeID].Host, p) {
+		if (r.proxyIPv4Only && !p.HasV4) || proxyRestricted(r.nodeConfigs[k.NodeID].Host, r.proxyIPv4Only) {
+			continue
+		}
+		if !physHasAnyIP(p) || r.outbounds["node:"+k.NodeID] == nil || r.proxyReachableLocked(r.nodeConfigs[k.NodeID].Host, p) {
 			continue
 		}
 		if e := r.health.entries[k]; e != nil && e.familyDown {
@@ -37,7 +40,8 @@ func (r *Router) resetNetworksLocked(old, next NetworkState) {
 	defer m.mu.Unlock()
 	changed := func(k PathHealthKey) bool {
 		host := r.nodeConfigs[k.NodeID].Host
-		return k.Kind == KindWifi && proxyLinkChanged(host, old.Wifi, next.Wifi) || k.Kind == KindCellular && proxyLinkChanged(host, old.Cellular, next.Cellular)
+		mask := func(p PhysicalNet) PhysicalNet { return proxyTransport(p, r.proxyIPv4Only) }
+		return k.Kind == KindWifi && proxyLinkChanged(host, mask(old.Wifi), mask(next.Wifi)) || k.Kind == KindCellular && proxyLinkChanged(host, mask(old.Cellular), mask(next.Cellular))
 	}
 	for k, e := range m.entries {
 		if !changed(k) {
@@ -58,7 +62,7 @@ func (r *Router) resetNetworksLocked(old, next NetworkState) {
 		return
 	}
 	provider := func(kind NetKind) (PhysicalDialer, bool) {
-		p, ok := r.PhysicalNetForKind(kind)
+		p, ok := r.proxyNetForKind(kind)
 		if !ok {
 			return nil, false
 		}
@@ -73,7 +77,7 @@ func (r *Router) resetNetworksLocked(old, next NetworkState) {
 			p = next.Cellular
 		}
 		ob := r.outbounds["node:"+k.NodeID]
-		if !physHasAnyIP(p) || ob == nil || !proxyReachable(r.nodeConfigs[k.NodeID].Host, p) {
+		if !physHasAnyIP(p) || ob == nil || !r.proxyReachableLocked(r.nodeConfigs[k.NodeID].Host, p) {
 			continue
 		}
 		e := &healthEntry{state: HealthUnhealthy, failedSince: time.Now()}
@@ -99,11 +103,14 @@ func (r *Router) waiting(kind NetKind, ref OutboundRef, obs map[string]Outbound)
 	var firstCheck time.Time
 	live := false
 	for _, id := range ref.NodeIDs {
+		if (r.proxyIPv4Only && !p.HasV4) || proxyRestricted(r.nodeConfigs[id].Host, r.proxyIPv4Only) {
+			continue
+		}
 		if obs["node:"+id] == nil {
 			continue
 		}
 		e := m.entries[PathHealthKey{kind, id}]
-		if !proxyReachable(r.nodeConfigs[id].Host, p) {
+		if !r.proxyReachableLocked(r.nodeConfigs[id].Host, p) {
 			// No packet can reach this literal. Its missing address family
 			// confirms the outage without dialing, even in mixed groups.
 			if e == nil || !e.familyDown || e.failedSince.IsZero() {

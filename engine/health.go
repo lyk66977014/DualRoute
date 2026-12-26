@@ -42,6 +42,10 @@ type ProxyHealthSnapshot struct {
 	ExitLoc       string `json:"exitLoc,omitempty"`
 	HasV4         bool   `json:"hasV4"`
 	HasV6         bool   `json:"hasV6"`
+	ExitState     string `json:"exitState,omitempty"`
+	ExitAt        int64  `json:"exitAt,omitempty"`
+	ProbeSource   string `json:"probeSource,omitempty"`
+	LatencyAt     int64  `json:"latencyAt,omitempty"`
 	ExitChecked   bool   `json:"exitChecked"`
 }
 
@@ -61,12 +65,15 @@ type healthEntry struct {
 	lastFailAt                            time.Time
 	latencyMs                             int64
 	lastError                             string
+	source                                string
+	latencyAt                             int64
 	lastCheckedAt                         int64
 	exitIPv4                              string
 	exitIPv6                              string
 	exitLoc                               string
 	hasV4                                 bool
 	hasV6                                 bool
+	exitAt                                int64
 	exitChecked                           bool
 	backoffSec                            int
 	probing                               bool
@@ -139,7 +146,7 @@ func fetchCloudflareTraceViaOutbound(ctx context.Context, phys PhysicalDialer, o
 			loc = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
 		}
 	}
-	if ip == "" {
+	if parsed := net.ParseIP(ip); parsed == nil || (parsed.To4() == nil) != isV6 {
 		return "", "", false
 	}
 	return ip, loc, true
@@ -236,6 +243,9 @@ func (m *PathHealthMonitor) getOrCreateLocked(k PathHealthKey) *healthEntry {
 func (m *PathHealthMonitor) IsHealthy(kind NetKind, nodeID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.isHealthyLocked(kind, nodeID)
+}
+func (m *PathHealthMonitor) isHealthyLocked(kind NetKind, nodeID string) bool {
 	e := m.entries[PathHealthKey{Kind: kind, NodeID: nodeID}]
 	if e == nil {
 		return true
@@ -260,11 +270,19 @@ func (m *PathHealthMonitor) failure(k PathHealthKey, expected *healthEntry, phys
 	shouldProbe := false
 
 	m.mu.Lock()
-	if m.probeAddressBlocked || (expected != nil && m.entries[k] != expected) {
+	if expected != nil && m.entries[k] != expected {
 		m.mu.Unlock()
 		return
 	}
 	e := m.getOrCreateLocked(k)
+	if m.probeAddressBlocked {
+		// Legacy settings may specify a forbidden probe. Preserve the observed
+		// failure without authorizing a different probe or a roaming fallback.
+		e.lastError = "probe_ipv6_disabled"
+		e.dnsStamp = nil
+		m.mu.Unlock()
+		return
+	}
 	if e.state != HealthHealthy || e.probing {
 		m.mu.Unlock()
 		return
@@ -321,7 +339,11 @@ func (m *PathHealthMonitor) runConfirmProbe(ctx context.Context,
 	if err == nil || e.lastTraffic.After(t0) {
 		e.state = HealthHealthy
 		e.failStreak = 0
-		e.latencyMs = rtt
+		if err == nil {
+			e.latencyMs = rtt
+			e.latencyAt = nowMs
+			e.source = "confirm"
+		}
 		e.lastError = ""
 		e.backoffSec = 0
 	} else {
@@ -419,6 +441,8 @@ func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey
 		e.dnsStamp = nil
 		e.state = HealthRecovering
 		e.latencyMs = time.Since(t0).Milliseconds()
+		e.source = "recovery"
+		e.latencyAt = time.Now().UnixMilli()
 		e.lastError = ""
 		e.lastCheckedAt = time.Now().UnixMilli()
 	}
@@ -474,6 +498,8 @@ func (m *PathHealthMonitor) recoveryAttempt(ctx context.Context, k PathHealthKey
 		e.state = HealthHealthy
 		e.failStreak = 0
 		e.latencyMs = time.Since(t1).Milliseconds()
+		e.source = "recovery"
+		e.latencyAt = time.Now().UnixMilli()
 		e.lastError = ""
 		e.lastCheckedAt = time.Now().UnixMilli()
 		e.recoverCancel = nil
@@ -578,6 +604,11 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 		e.state = HealthHealthy
 		e.failStreak = 0
 		e.latencyMs = rtt
+		e.latencyAt = nowMs
+		e.source = "group"
+		if immediate || m.measurementOnly {
+			e.source = "manual"
+		}
 		e.lastError = ""
 		if e.recoverCancel != nil {
 			e.recoverCancel()
@@ -609,7 +640,7 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 	// For active/bound nodes that pass probe, also inspect true IPv4/IPv6 exit reachability & exit IP.
 	if err == nil && startRecoveryOnFail && immediate && ob != defaultDirectOutbound {
 		ex := probeProxyExit(ctx, phys, ob, ipv4Only)
-		if ex.hasV4 || ex.hasV6 {
+		{
 			m.mu.Lock()
 			if e2 := m.entries[k]; e2 == e && ctx.Err() == nil {
 				e2.exitIPv4 = ex.exitIPv4
@@ -617,7 +648,8 @@ func (m *PathHealthMonitor) probeContext(ctx context.Context, kind NetKind, node
 				e2.exitLoc = ex.exitLoc
 				e2.hasV4 = ex.hasV4
 				e2.hasV6 = ex.hasV6
-				e2.exitChecked = true
+				e2.exitChecked = ex.hasV4 || ex.hasV6
+				e2.exitAt = time.Now().UnixMilli()
 			}
 			m.mu.Unlock()
 		}
@@ -671,11 +703,11 @@ func (m *PathHealthMonitor) Snapshots() map[string]ProxyHealthSnapshot {
 	out := make(map[string]ProxyHealthSnapshot, len(m.entries))
 	for k, e := range m.entries {
 		out[k.PathKey()] = ProxyHealthSnapshot{
-			PathKey:       k.PathKey(),
-			Kind:          string(k.Kind),
-			NodeID:        k.NodeID,
-			Status:        e.state,
-			LatencyMs:     e.latencyMs,
+			PathKey:   k.PathKey(),
+			Kind:      string(k.Kind),
+			NodeID:    k.NodeID,
+			Status:    e.state,
+			LatencyMs: e.latencyMs, ProbeSource: e.source, LatencyAt: e.latencyAt,
 			LastError:     e.lastError,
 			LastCheckedAt: e.lastCheckedAt,
 			ExitIPv4:      e.exitIPv4,
@@ -683,7 +715,7 @@ func (m *PathHealthMonitor) Snapshots() map[string]ProxyHealthSnapshot {
 			ExitLoc:       e.exitLoc,
 			HasV4:         e.hasV4,
 			HasV6:         e.hasV6,
-			ExitChecked:   e.exitChecked,
+			ExitChecked:   e.exitChecked, ExitAt: e.exitAt,
 		}
 	}
 	return out

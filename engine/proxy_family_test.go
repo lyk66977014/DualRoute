@@ -49,7 +49,7 @@ func TestIPv4DNSNeverSubstitutesResolver(t *testing.T) {
 	r := NewRouter()
 	r.UpdateNetworks(dualReadyNetworks())
 	defer r.health.StopAll()
-	env := PoliciesEnvelope{ProxyIPv4Only: true, ProxyFeatureEnabled: true, ProxyDns: []string{"2001:db8::53"}, ProxyNodes: []ProxyNodeConfig{{ID: "p", Protocol: "socks5", Host: "2001:db8::10", Port: 443}}, Rules: map[string]AppPolicyRule{"1": {Policy: PolicyWifiFirst, WifiOutbound: OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"p"}}}}}
+	env := PoliciesEnvelope{ProxyIPv4Only: true, ProxyFeatureEnabled: true, ProxyDns: []string{"2001:db8::53"}, ProxyNodes: []ProxyNodeConfig{{ID: "p", Protocol: "socks5", Host: "192.0.2.10", Port: 443}}, Rules: map[string]AppPolicyRule{"1": {Policy: PolicyWifiFirst, WifiOutbound: OutboundRef{Type: OutboundTypeProxy, NodeIDs: []string{"p"}}}}}
 	applyAudit(r, env)
 	_, d := r.DecideForFlow(1, net.ParseIP("198.18.0.2"), 53, false)
 	if d.Allow || d.Reason != "proxy_dns_no_ipv4" {
@@ -57,7 +57,21 @@ func TestIPv4DNSNeverSubstitutesResolver(t *testing.T) {
 	}
 	_, d = r.DecideForFlow(1, net.ParseIP("192.0.2.1"), 443, false)
 	if !d.Allow || d.NodeID != "p" || d.Kind != KindWifi {
-		t.Fatal("v6 peer should still carry v4 targets", d)
+		t.Fatal("IPv4 proxy target unavailable", d)
+	}
+	env.ProxyNodes[0].Host = "2001:db8::10"
+	applyAudit(r, env)
+	for _, port := range []int{53, 443} {
+		_, d = r.DecideForFlow(1, net.ParseIP("192.0.2.1"), port, false)
+		if d.Allow {
+			t.Fatal("disabled v6 peer must not cause direct fallback", d)
+		}
+	}
+	env.ProxyIPv4Only = false
+	applyAudit(r, env)
+	_, d = r.DecideForFlow(1, net.ParseIP("192.0.2.1"), 443, false)
+	if !d.Allow || d.NodeID != "p" {
+		t.Fatal("v6 peer not restored", d)
 	}
 }
 func TestFilterDNSHints(t *testing.T) {

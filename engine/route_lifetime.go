@@ -104,7 +104,10 @@ func (r *Router) updateInstancesLocked() []func() {
 	var releases []func()
 	for _, ob := range r.outbounds {
 		if x, ok := ob.(networkBound); ok {
-			if release := x.updateHandles(r.nets); release != nil {
+			ns := r.nets
+			ns.Wifi = proxyTransport(ns.Wifi, r.proxyIPv4Only)
+			ns.Cellular = proxyTransport(ns.Cellular, r.proxyIPv4Only)
+			if release := x.updateHandles(ns); release != nil {
 				releases = append(releases, release)
 			}
 		}
@@ -157,8 +160,25 @@ func lostCapability(a, b PhysicalNet) bool {
 	return a.Handle != b.Handle || (a.HasV4 && !b.HasV4) || (a.HasV6 && !b.HasV6)
 }
 func linkChanged(a, b PhysicalNet) bool { return lostCapability(a, b) || lostCapability(b, a) }
+
+// An interface zone cannot be rebound to an arbitrary Android network.
+// Reject it before resolving or probing, even when dual stack is enabled.
+func scopedProxyHost(host string) bool {
+	return strings.Contains(host, ":") && strings.Contains(host, "%")
+}
+func proxyRestricted(host string, only4 bool) bool {
+	return scopedProxyHost(host) || (only4 && isIPv6Literal(host))
+}
+func isIPv6Literal(host string) bool {
+	raw, _, _ := strings.Cut(strings.Trim(strings.TrimSpace(host), "[]"), "%")
+	ip := net.ParseIP(raw)
+	return ip != nil && ip.To4() == nil
+}
 func proxyReachable(host string, p PhysicalNet) bool {
-	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if scopedProxyHost(host) {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
 	return ip == nil || supportsFamily(p, ip.To4() == nil)
 }
 
@@ -169,7 +189,7 @@ func proxyLinkChanged(host string, old, next PhysicalNet) bool {
 	if old.Handle != next.Handle || physHasAnyIP(old) != physHasAnyIP(next) {
 		return true
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
 	if ip == nil {
 		return lostCapability(old, next)
 	}

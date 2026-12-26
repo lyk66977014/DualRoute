@@ -138,6 +138,9 @@ func (d *DirectOutbound) Close() error { return nil }
 
 // resolveProxyServerIP resolves the proxy server's own address strictly via phys.ResolveIP.
 func resolveProxyServerIP(ctx context.Context, phys PhysicalDialer, host string) (net.IP, string, error) {
+	if scopedProxyHost(host) {
+		return nil, "", fmt.Errorf("unsupported scoped proxy address")
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
 			if !phys.HasV4() {
@@ -212,6 +215,9 @@ func resolveViaPhysicalDialer(ctx context.Context, phys PhysicalDialer, host str
 	}
 	dnsList := phys.DnsServers()
 	if len(dnsList) == 0 {
+		if p, ok := phys.(interface{ explicitDNS() bool }); ok && p.explicitDNS() {
+			return nil, fmt.Errorf("configured_dns_unavailable")
+		}
 		if phys.NetKind() == KindWifi {
 			dnsList = []string{"223.5.5.5", "119.29.29.29"}
 		} else {
@@ -250,6 +256,12 @@ func resolveViaPhysicalDialer(ctx context.Context, phys PhysicalDialer, host str
 	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if !phys.HasV6() {
+		if !phys.HasV4() {
+			return nil, fmt.Errorf("no IPv4 transport available")
+		}
+		return r.LookupIP(resolveCtx, "ip4", host)
+	}
 	addrs, err := r.LookupIPAddr(resolveCtx, host)
 	if err != nil {
 		return nil, err

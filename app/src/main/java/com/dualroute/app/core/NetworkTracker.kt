@@ -1,6 +1,10 @@
 package com.dualroute.app.core
 
 import android.content.Context
+import com.dualroute.app.model.LinkChecks
+import com.dualroute.app.model.LinkSample
+import com.dualroute.app.model.matchesProbe
+import com.dualroute.app.model.MS_CHECK
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -32,7 +36,6 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.URL
-import org.json.JSONObject
 
 /**
  * Tracks Wi-Fi, Cellular (actively kept alive on demand via requestNetwork), and Ethernet/Other
@@ -53,11 +56,32 @@ class NetworkTracker(
     companion object {
         private const val TAG = "DualRouteNetTracker"
         private const val RECOVERY_STABILIZE_MS = 3_000L
-        private val PROBE_URLS = listOf(
-            "http://connect.rom.miui.com/generate_204",
-            "http://cp.cloudflare.com/generate_204",
-            "http://connectivitycheck.gstatic.com/generate_204",
-        )
+    }
+
+    private var checks = LinkChecks()
+    private val samples = mutableMapOf<Long, LinkSample>()
+
+    fun configureChecks(value: LinkChecks) {
+        val changed = synchronized(lock) {
+            val affected = buildList {
+                if (checks.wifi != value.wifi) wifiNet?.let { add("WIFI" to it) }
+                if (checks.mobile != value.mobile) cellNet?.let { add("CELLULAR" to it) }
+            }
+            checks = value
+            for ((kind, network) in affected) {
+                val handle = network.networkHandle
+                probeJobs.remove(handle)?.cancel()
+                samples.remove(handle)
+                cooldown.reset(handle)
+                probePassed.remove(handle)
+                if (kind == "WIFI") wifiInfo = wifiInfo.copy(linkSample = null, checkingLink = false)
+                else cellInfo = cellInfo.copy(linkSample = null, checkingLink = false)
+            }
+            affected
+        }
+        for ((kind, net) in changed) {
+            handleUpdate(kind, net, cm.getNetworkCapabilities(net), cm.getLinkProperties(net))
+        }
     }
 
     private val cm = context.getSystemService(ConnectivityManager::class.java)
@@ -76,6 +100,7 @@ class NetworkTracker(
     private var cellInfo = PhysicalNetworkInfo()
     private var otherInfo = PhysicalNetworkInfo()
 
+    private val cooldown = LinkCooldown()
     private val probePassed = HashMap<Long, Boolean>()
     private val probeJobs = HashMap<Long, Job>()
     private val publicIpJobs = HashMap<String, Job>()
@@ -179,6 +204,8 @@ class NetworkTracker(
             wifiInfo = PhysicalNetworkInfo()
             cellInfo = PhysicalNetworkInfo()
             otherInfo = PhysicalNetworkInfo()
+            samples.clear()
+            cooldown.clear()
             probePassed.clear()
             probeJobs.values.forEach { it.cancel() }
             probeJobs.clear()
@@ -216,6 +243,8 @@ class NetworkTracker(
                 var lostHandle = 0L
                 synchronized(lock) {
                     val h = network.networkHandle
+                    samples.remove(h)
+                    cooldown.reset(h)
                     probePassed.remove(h)
                     probeJobs.remove(h)?.cancel()
                     when (kind) {
@@ -295,16 +324,7 @@ class NetworkTracker(
             else -> PhysicalLinkState.UNAVAILABLE
         }
 
-        val prev = synchronized(lock) {
-            when (kind) {
-                "WIFI" -> wifiInfo
-                "CELLULAR" -> cellInfo
-                else -> otherInfo
-            }
-        }
-        val sameHandle = prev.handle == handle
-
-        val info = PhysicalNetworkInfo(
+        var info = PhysicalNetworkInfo(
             state = state,
             handle = handle,
             hasV4 = hasV4,
@@ -315,17 +335,11 @@ class NetworkTracker(
             signalLevel = signalLevel,
             isRoaming = isRoaming,
             downKbps = downKbps,
-            publicIp = if (sameHandle) prev.publicIp else "",
-            publicIpv6 = if (sameHandle) prev.publicIpv6 else "",
-            publicRegion = if (sameHandle) prev.publicRegion else "",
-            probingPublicIp = if (sameHandle) prev.probingPublicIp else false,
-            v4Reachable = if (sameHandle) prev.v4Reachable else null,
-            v6Reachable = if (sameHandle) prev.v6Reachable else null,
             dnsServers = dns,
             validatedBySystem = sysValidated,
             validatedByProbe = probeOk,
             interfaceName = lp?.interfaceName.orEmpty(),
-            wifiSsid = wifiSsid.ifBlank { if (sameHandle) prev.wifiSsid else "" },
+            wifiSsid = wifiSsid,
             simCarrierName = simOp,
             simCountryIso = simIso,
             carrierName = netOp,
@@ -335,14 +349,22 @@ class NetworkTracker(
         var becameReady = false
         synchronized(lock) {
             if (!started) return
-            val oldHandle = when (kind) {
-                "WIFI" -> wifiInfo.handle
-                "CELLULAR" -> cellInfo.handle
-                else -> otherInfo.handle
+            val prev = when (kind) {
+                "WIFI" -> wifiInfo
+                "CELLULAR" -> cellInfo
+                else -> otherInfo
             }
+            val oldHandle = prev.handle
+            if (!info.sameExitPath(prev)) publicIpJobs.remove(kind)?.cancel()
+            info = info.withPreviousExit(prev).copy(
+                wifiSsid = wifiSsid.ifBlank { if (oldHandle == handle) prev.wifiSsid else "" },
+                linkSample = samples[handle], checkingLink = probeJobs.containsKey(handle),
+            )
             if (oldHandle != handle) {
-                publicIpJobs.remove(kind)?.cancel()
                 probeJobs.remove(oldHandle)?.cancel()
+                samples.remove(oldHandle)
+                cooldown.reset(oldHandle)
+                probePassed.remove(oldHandle)
             }
             when (kind) {
                 "WIFI" -> {
@@ -363,22 +385,11 @@ class NetworkTracker(
                 }
             }
 
-            // For a network with an IP address and no system validation, run an
-            // asynchronous HTTP 204 probe bound to that network.
-            if (!ready && (hasV4 || hasV6) && !captivePortal && probeJobs[handle] == null) {
-                probeJobs[handle] = scope.launch(Dispatchers.IO) {
-                    val ok = runBoundHttp204Probe(network)
-                    synchronized(lock) {
-                        if (!started || !isActive || probeJobs[handle] !== coroutineContext[Job]) return@launch
-                        probeJobs.remove(handle)
-                        if (ok) probePassed[handle] = true
-                    }
-                    if (ok) {
-                        handleUpdate(kind, network, cm.getNetworkCapabilities(network), cm.getLinkProperties(network))
-                    }
-                }
+            if (sysValidated) cooldown.reset(handle)
+            if (!ready && (hasV4 || hasV6) && !captivePortal && probeJobs[handle] == null &&
+                cooldown.allowed(handle, android.os.SystemClock.elapsedRealtime())) {
+                startCheckLocked(kind, network, manual = false)
             }
-
             if (becameReady) {
                 scheduleStabilizationLocked(kind, handle)
             }
@@ -409,15 +420,69 @@ class NetworkTracker(
         }
     }
 
-    private suspend fun runBoundHttp204Probe(network: Network): Boolean {
-        for (urlStr in PROBE_URLS) {
-            val ok = boundRequest(network, urlStr, 3000) { conn ->
-                conn.instanceFollowRedirects = false
-                conn.responseCode in 200..299
-            }
-            if (ok == true) return true
+    fun verifyLink(mobile: Boolean) {
+        synchronized(lock) {
+            val net = (if (mobile) cellNet else wifiNet) ?: return
+            if (!started || probeJobs.containsKey(net.networkHandle)) return
+            cooldown.reset(net.networkHandle)
+            startCheckLocked(if (mobile) "CELLULAR" else "WIFI", net, manual = true)
         }
-        return false
+        publishSnapshot()
+    }
+
+    private fun startCheckLocked(kind: String, network: Network, manual: Boolean) {
+        val handle = network.networkHandle
+        val pair = if (kind == "CELLULAR") checks.mobile else checks.wifi
+        fun show(checking: Boolean) {
+            fun PhysicalNetworkInfo.withStatus() = copy(checkingLink = checking, linkSample = samples[handle])
+            when (kind) {
+                "WIFI" -> wifiInfo = wifiInfo.withStatus()
+                "CELLULAR" -> cellInfo = cellInfo.withStatus()
+                else -> otherInfo = otherInfo.withStatus()
+            }
+        }
+        show(true)
+        probeJobs[handle] = scope.launch(Dispatchers.IO) {
+            var sample: LinkSample? = null
+            for (url in listOf(pair.main, pair.spare)) {
+                if (url.isBlank()) break
+                val start = android.os.SystemClock.elapsedRealtime()
+                var code = 0
+                val ok = boundRequest(network, url, 3000) { conn ->
+                    code = conn.responseCode
+                    val body = if (url == MS_CHECK && code == 200) conn.inputStream.use { stream ->
+                        val bytes = java.io.ByteArrayOutputStream()
+                        while (bytes.size() < 23) {
+                            val next = stream.read()
+                            if (next < 0) break
+                            bytes.write(next)
+                        }
+                        bytes.toString("UTF-8")
+                    } else ""
+                    matchesProbe(url, code, body)
+                } == true
+                sample = LinkSample(url, url == pair.spare, code, android.os.SystemClock.elapsedRealtime() - start,
+                    System.currentTimeMillis(), ok)
+                if (ok) break
+            }
+            val result = sample ?: return@launch
+            synchronized(lock) {
+                if (!started || !isActive || probeJobs[handle] !== coroutineContext[Job]) return@launch
+                probeJobs.remove(handle)
+                samples[handle] = result
+                show(false)
+                // A user-initiated measurement must not change route eligibility.
+                if (!manual) {
+                    if (result.passed) {
+                        cooldown.reset(handle)
+                        probePassed[handle] = true
+                    } else cooldown.failed(handle, android.os.SystemClock.elapsedRealtime())
+                }
+            }
+            if (!manual && result.passed) {
+                handleUpdate(kind, network, cm.getNetworkCapabilities(network), cm.getLinkProperties(network))
+            } else publishSnapshot()
+        }
     }
 
     private suspend fun <T> boundRequest(
@@ -426,6 +491,7 @@ class NetworkTracker(
         conn.connectTimeout = timeout
         conn.readTimeout = timeout
         conn.useCaches = false
+        conn.instanceFollowRedirects = false
         conn.setRequestProperty("Connection", "close")
         read(conn)
     }
@@ -645,23 +711,17 @@ class NetworkTracker(
         var v6Ok = false
 
         boundRequest(network, "http://ip-api.com/json/?fields=status,query,countryCode,city&lang=zh-CN", 3500) { conn ->
-            if (conn.responseCode in 200..299) {
-                val obj = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                if (obj.optString("status") == "success") {
-                    val q = obj.optString("query")
-                    val cc = obj.optString("countryCode")
-                    val city = obj.optString("city")
-                    if (q.isNotBlank()) {
-                        ipv4 = q
-                        v4Ok = true
-                        region = listOf(cc, city).filter { it.isNotBlank() }.joinToString(" · ")
-                    }
+            if (conn.responseCode == 200) {
+                readExitBody(conn.inputStream)?.let(::parseIpApi)?.let { (address, location) ->
+                    ipv4 = address
+                    region = location
+                    v4Ok = true
                 }
             }
         }
 
         if (!v4Ok) {
-            val trace4 = fetchCloudflareTrace(network, "https://1.1.1.1/cdn-cgi/trace")
+            val trace4 = fetchCloudflareTrace(network, "https://1.1.1.1/cdn-cgi/trace", v6 = false)
             if (trace4 != null) {
                 ipv4 = trace4.first
                 v4Ok = true
@@ -670,7 +730,7 @@ class NetworkTracker(
         }
 
         // 2. Real IPv6 connectivity probe via Cloudflare literal IPv6 HTTPS endpoint
-        val trace6 = fetchCloudflareTrace(network, "https://[2606:4700:4700::1111]/cdn-cgi/trace")
+        val trace6 = fetchCloudflareTrace(network, "https://[2606:4700:4700::1111]/cdn-cgi/trace", v6 = true)
         if (trace6 != null) {
             ipv6 = trace6.first
             v6Ok = true
@@ -686,18 +746,10 @@ class NetworkTracker(
         )
     }
 
-    private suspend fun fetchCloudflareTrace(network: Network, urlStr: String): Pair<String, String>? =
+    private suspend fun fetchCloudflareTrace(network: Network, urlStr: String, v6: Boolean): Pair<String, String>? =
         boundRequest(network, urlStr, 3000) { conn ->
-            if (conn.responseCode !in 200..299) return@boundRequest null
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            var ip = ""
-            var loc = ""
-            for (line in text.lineSequence()) {
-                val t = line.trim()
-                if (t.startsWith("ip=")) ip = t.removePrefix("ip=").trim()
-                else if (t.startsWith("loc=")) loc = t.removePrefix("loc=").trim()
-            }
-            if (ip.isNotBlank()) ip to loc else null
+            if (conn.responseCode != 200) return@boundRequest null
+            readExitBody(conn.inputStream)?.let { parseExitTrace(it, v6) }
         }
 
     private fun extractLocalIpv4(lp: LinkProperties?): String {
@@ -768,4 +820,16 @@ internal suspend fun <T> cancellableProbe(
     }
     currentCoroutineContext().ensureActive()
     return result
+}
+
+// Called under NetworkTracker.lock. No periodic work or timers.
+internal class LinkCooldown {
+    private val failures = mutableMapOf<Long, Pair<Long, Long>>()
+    fun allowed(handle: Long, now: Long) = now >= (failures[handle]?.second ?: 0L)
+    fun failed(handle: Long, now: Long) {
+        val delay = ((failures[handle]?.first ?: 7500L) * 2).coerceAtMost(60000L)
+        failures[handle] = delay to (now + delay)
+    }
+    fun reset(handle: Long) { failures.remove(handle) }
+    fun clear() = failures.clear()
 }

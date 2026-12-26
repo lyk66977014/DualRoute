@@ -44,7 +44,7 @@ object NativeEngine {
     external fun nativeProbeCatalog(requestJson: String)
     external fun nativeGetStatsJson(): String
 
-    fun encodeDnsList(dns: List<String>): String = JSONArray(dns).toString()
+    fun encodeDnsList(dns: List<String>, explicit: Boolean): String = JSONObject().put("servers", JSONArray(dns)).put("explicit", explicit).toString()
 
     fun encodePoliciesEnvelope(
         lanBypass: Boolean,
@@ -126,6 +126,7 @@ object NativeEngine {
             .put("resetFallbackOnRecovery", resetFallbackOnRecovery)
             .put("proxyFeatureEnabled", proxyFeatureEnabled)
             .put("proxyIPv4Only", !proxyIpv6Enabled)
+            .put("explicitProxyDns", true)
             .put("proxyDns", JSONArray(proxyDns))
             .put("probeUrl", probeUrl)
             .put("fallbackWaitSec", fallbackWaitSec)
@@ -175,6 +176,12 @@ object NativeEngine {
                         cellularBytes = st.optLong("cellularBytes"),
                         blockedFlows = st.optLong("blockedFlows"),
                         lastExit = st.optString("lastExit"),
+                        lastBlockReason = st.optString("lastBlockReason"),
+                        lastBlockProto = st.optString("lastBlockProto"),
+                        lastBlockIsV6 = st.optBoolean("lastBlockIsV6"),
+                        lastBlockPort = st.optInt("lastBlockPort"),
+                        lastBlockAt = st.optLong("lastBlockAt"),
+                        lastExitAt = st.optLong("lastExitAt"),
                     )
                 }
             }
@@ -193,6 +200,10 @@ object NativeEngine {
                             status = h.optString("status"),
                             latencyMs = h.optLong("latencyMs"),
                             lastError = h.optString("lastError"),
+                            probeSource = h.optString("probeSource"),
+                            latencyAt = h.optLong("latencyAt"),
+                            exitState = h.optString("exitState"),
+                            exitAt = h.optLong("exitAt"),
                             lastCheckedAt = h.optLong("lastCheckedAt"),
                             exitIpv4 = h.optString("exitIpv4"),
                             exitIpv6 = h.optString("exitIpv6"),
@@ -218,6 +229,7 @@ object NativeEngine {
                 uidStats = uidStatsMap,
                 groupActivity = groupActivity,
                 nodeHealth = readHealth("nodeHealth"),
+                proxyExits = readHealth("proxyExits"),
                 manualResults = readHealth("manualResults"),
                 recentEvents = events.reversed(),
             )

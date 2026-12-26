@@ -404,6 +404,10 @@ func (s *Socks5Outbound) DialUDP(ctx context.Context, phys PhysicalDialer, targe
 	}
 	udpNet := "udp4"
 	if relayIP.To4() == nil {
+		if !phys.HasV6() {
+			_ = ctrl.Close()
+			return nil, ErrUdpUnsupported
+		}
 		udpNet = "udp6"
 	}
 	pkt, err := phys.ListenPacket(ctx, udpNet)

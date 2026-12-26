@@ -127,10 +127,10 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 		r.dnsCellCount.Add(1)
 	}
 	d.fallbackDemand.touch()
-	r.AddBytesForUID(uid, d.Kind, int64(len(query)))
+
 	if typ, ok := extractDnsFirstQType(query); ok && ((d.ProxyIPv4Only && typ == dnsTypeAAAA) || (d.DnsMode == DnsPhysicalDirect && shouldSuppressDirectDnsQType(d.PhysNet, typ))) {
 		if reply, ok := buildEmptyDnsNoError(query); ok {
-			r.AddBytesForUID(uid, d.Kind, int64(len(reply)))
+
 			return reply
 		}
 	}
@@ -166,6 +166,7 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 			}
 			// DNS reachability cannot prove the data path is healthy. Even a
 			// successful answer must not cancel a pending transport confirmation.
+			r.transfer(uid, d, len(answer), true)
 			watch.sentBytes()
 			return answer
 		})
@@ -203,7 +204,9 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 		if !r.decisionCurrent(uid, d) {
 			return nil
 		}
-		if _, err := conn.Write(query); err != nil {
+		written, err := conn.Write(query)
+		r.transfer(uid, d, written, false)
+		if err != nil || written != len(query) {
 			return nil
 		}
 		resp = make([]byte, 4097)
@@ -212,12 +215,13 @@ func (ts *TunStack) answerDNS(ctx context.Context, uid, policy int, d RouteDecis
 			return nil
 		}
 		resp = resp[:n]
+		r.transfer(uid, d, n, true)
 	}
 	if !r.decisionCurrent(uid, d) {
 		return nil
 	}
 	d.fallbackDemand.touch()
-	r.AddBytesForUID(uid, d.Kind, int64(len(resp)))
+
 	r.RecordEvent("DNS", uid, policy, target, d.exitLabel(), reason)
 	return resp
 }

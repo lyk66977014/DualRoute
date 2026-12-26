@@ -87,8 +87,7 @@ func exchangeDnsOverProxyTCPTracked(
 	}
 
 	if r != nil && !r.decisionCurrent(uid, dec) {
-		r.blockedFlows.Add(1)
-		r.recordUidBlocked(uid)
+		r.block(uid, dec, "uid_rule_gen_stale_pre_write")
 		r.RecordEvent("DNS", uid, policy, dnsTarget, "DENY", "uid_rule_gen_stale_pre_write")
 		return nil, ErrDnsFlowStale
 	}
@@ -100,7 +99,14 @@ func exchangeDnsOverProxyTCPTracked(
 	frame := make([]byte, 2+len(query))
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))
 	copy(frame[2:], query)
-	if _, err := conn.Write(frame); err != nil {
+	written, werr := conn.Write(frame)
+	if r != nil {
+		r.transfer(uid, dec, max(0, written-2), false)
+	}
+	if werr == nil && written != len(frame) {
+		werr = io.ErrShortWrite
+	}
+	if err := werr; err != nil {
 		if r != nil && !r.decisionCurrent(uid, dec) {
 			return nil, ErrDnsFlowStale
 		}

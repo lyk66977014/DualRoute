@@ -19,31 +19,17 @@ internal fun parseProbeMinutes(input: String): Int? =
         ?.toIntOrNull()?.takeIf { it in 1..1440 }
 
 @Composable
-internal fun ProbeSettings(settings: AppSettings, save: (String, Int) -> Unit) {
-    var editing by remember { mutableStateOf(false) }
+internal fun ProxyEditor(settings: AppSettings, close: () -> Unit, save: (String, Int) -> Unit) {
     val preset = URL_TEST_URL_PRESETS.find { it.second == settings.probeUrl }
-    Card(onClick = { editing = true }, modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("代理检测与回退", style = MaterialTheme.typography.titleMedium)
-            Text("${preset?.first ?: "自定义网址"} · ${settings.probeMinutes} 分钟", color = MaterialTheme.colorScheme.primary)
-            if (!settings.proxyIpv6Enabled && runCatching { java.net.URI(settings.probeUrl).host?.contains(':') == true }.getOrDefault(false)) {
-                Text("检测网址使用 IPv6 地址，当前已暂停代理检测。请改用域名、IPv4 地址或开启代理 IPv6。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            Text("自动选择组按此间隔测速。主网络代理故障时，至少等待这段时间才允许切换备用网络。单节点正常时不做周期测速。",
-                style = MaterialTheme.typography.bodySmall)
-        }
-    }
-    if (!editing) return
     val intervals = URL_TEST_INTERVAL_OPTIONS.map { (label, seconds) -> label to seconds / 60 }
     var site by remember { mutableStateOf(preset) }
     var interval by remember { mutableStateOf(intervals.find { it.second == settings.probeMinutes }) }
     var customUrl by remember { mutableStateOf(if (preset == null) settings.probeUrl else "") }
     var customMinutes by remember { mutableStateOf(if (interval == null) settings.probeMinutes.toString() else "") }
     val url = site?.second ?: customUrl
+    val blocked = incompatibleProbe(url, settings.proxyIpv6Enabled)
     val number = interval?.second ?: parseProbeMinutes(customMinutes)
-    AlertDialog(onDismissRequest = { editing = false }, title = { Text("代理检测与回退") },
+    AlertDialog(onDismissRequest = { close() }, title = { Text("代理检测与回退") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 ProbeDropdown("检测网址", URL_TEST_URL_PRESETS, site, "自定义网址",
@@ -51,7 +37,7 @@ internal fun ProbeSettings(settings: AppSettings, save: (String, Int) -> Unit) {
                 if (site == null) OutlinedTextField(
                     value = customUrl, onValueChange = { customUrl = it.trim() },
                     label = { Text("HTTP / HTTPS 网址") }, modifier = Modifier.fillMaxWidth(),
-                    isError = customUrl.isNotBlank() && !validProbeUrl(customUrl),
+                    isError = blocked || customUrl.isNotBlank() && !validProbeUrl(customUrl),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), singleLine = true,
                 )
                 ProbeDropdown("检测与回退间隔", intervals, interval, "自定义时间", onSelect = { interval = it })
@@ -64,17 +50,19 @@ internal fun ProbeSettings(settings: AppSettings, save: (String, Int) -> Unit) {
                     } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true,
                 )
+                if (scopedProbeUrl(url)) Text("检测地址不能指定 IPv6 网卡或作用域。", color = MaterialTheme.colorScheme.error)
+                else if (blocked) Text("代理 IPv6 已关闭，请改用域名或 IPv4 检测地址。", color = MaterialTheme.colorScheme.error)
                 Text("等待期间该应用可能暂时断网。物理网络断开时仍按基础策略切换。", style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = { TextButton(enabled = validProbeUrl(url) && number != null,
-            onClick = { save(url, checkNotNull(number)); editing = false }) { Text("保存") } },
-        dismissButton = { TextButton(onClick = { editing = false }) { Text("取消") } })
+        confirmButton = { TextButton(enabled = !blocked && validProbeUrl(url) && number != null,
+            onClick = { save(url, checkNotNull(number)); close() }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = { close() }) { Text("取消") } })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun <T> ProbeDropdown(
+internal fun <T> ProbeDropdown(
     label: String,
     options: List<Pair<String, T>>,
     selected: Pair<String, T>?,

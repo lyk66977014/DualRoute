@@ -188,7 +188,15 @@ internal fun LockedNodes(nodes: List<ProxyNodeConfig>, groups: List<ProxyGroupCo
         if (groups.isNotEmpty()) {
             item { ReadOnlyHeading("策略组 (${groups.size})") }
             items(groups) { group ->
-                ReadGroup { ReadRow(Icons.Rounded.Hub, group.name, detail = group.mode.labelZh, round = true) }
+                val enabled = LocalProbeUi.current.settings.proxyIpv6Enabled
+                val skipped = remember(nodes, group, enabled) {
+                    val ids = com.dualroute.app.model.resolveGroupNodeIds(group, nodes).toSet()
+                    com.dualroute.app.model.groupAvailability(nodes.filter { it.id in ids }.map { it.host }, enabled)
+                }
+                ReadGroup {
+                    ReadRow(Icons.Rounded.Hub, group.name, detail = group.mode.labelZh, round = true)
+                    skipped?.let { V6Notice(it) }
+                }
                 Spacer(Modifier.height(6.dp))
             }
         }
@@ -215,7 +223,7 @@ internal fun LockedNodes(nodes: List<ProxyNodeConfig>, groups: List<ProxyGroupCo
                         shape = RoundedCornerShape(4.dp, 4.dp, bottom, bottom)) {
                         Box(Modifier.padding(horizontal = 14.dp)) {
                             ReadRow(Icons.Rounded.Dns, node.name, if (status.isEmpty()) "暂无状态" else "",
-                                (listOf(node.protocolBadgeZh) + status).joinToString(" · "),
+                                (listOfNotNull(node.protocolBadgeZh, com.dualroute.app.model.proxyRestriction(node.host, LocalProbeUi.current.settings.proxyIpv6Enabled)) + status).joinToString(" · "),
                                 chip = true, muted = true, round = true)
                         }
                     }
@@ -237,16 +245,15 @@ internal fun LockedSettings(settings: AppSettings, unlock: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         ReadOnlyBanner(unlock)
-        ReadGroup("代理检测与回退") {
-            val site = URL_TEST_URL_PRESETS.find { it.second == settings.probeUrl }?.first ?: "自定义网址"
-            ReadRow(Icons.Rounded.Speed, site, "${settings.probeMinutes} 分钟")
-        }
+        NetworkOptions()
         ReadGroup("路由与显示") {
             flag(Icons.Rounded.Refresh, "回切时重置旧连接", settings.resetFallbackOnRecovery)
             HorizontalDivider()
             flag(Icons.Rounded.Lan, "局域网直连", settings.lanBypassEnabled)
             HorizontalDivider()
             flag(Icons.Rounded.Apps, "显示系统应用", settings.showSystemApps)
+            HorizontalDivider()
+            flag(Icons.Rounded.VisibilityOff, "在最近任务中隐藏", settings.hideRecent)
         }
         ReadGroup("分通道 DNS") {
             ReadRow(Icons.Rounded.Wifi, "Wi-Fi 直连", settings.wifiDnsMode.labelZh)

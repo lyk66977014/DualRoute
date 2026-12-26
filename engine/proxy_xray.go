@@ -187,6 +187,9 @@ func buildXrayOutbound(cfg ProxyNodeConfig) Outbound {
 	}
 }
 
+// An exit lookup must not retain a live instance for an otherwise idle path.
+func (x *XrayOutbound) temporaryExitOutbound() Outbound { return buildXrayOutbound(x.cfg) }
+
 func (x *XrayOutbound) ID() string        { return "node:" + x.cfg.ID }
 func (x *XrayOutbound) Protocol() string  { return strings.ToLower(x.cfg.Protocol) }
 func (x *XrayOutbound) SupportsUDP() bool { return x.cfg.UdpEnabled }

@@ -1,5 +1,6 @@
 package com.dualroute.app.ui
 
+import androidx.core.content.edit
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -120,7 +121,7 @@ internal fun RoutingTemplatesSheet(
     var pinned by remember { mutableStateOf(prefs.getStringSet("pinned", emptySet()).orEmpty().toSet()) }
     fun updatePins(ids: Set<String>) {
         pinned = ids.intersect(templates.map { it.id }.toSet())
-        prefs.edit().putStringSet("pinned", pinned).apply()
+        prefs.edit { putStringSet("pinned", pinned) }
     }
     var query by remember { mutableStateOf("") }
     var folded by remember(query) { mutableStateOf(emptySet<String>()) }

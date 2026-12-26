@@ -4,24 +4,25 @@
 
 ## Beta 下载
 
-V0.8.8-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
+V0.8.9-beta 需要 Android 13（API 33）及以上。优先选择 ARM64 APK，x86_64 模拟器可用 Universal APK。
 
-[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-arm64-release.apk)
+[**下载 ARM64 APK（适合大多数 Android 手机）**](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.9-beta/DualRoute-v0.8.9-arm64-release.apk)
 
-[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.8-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
+[下载 Universal APK（含 x86_64）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.9-beta/DualRoute-v0.8.9-universal-release.apk) · [Beta 发布说明](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.9-beta) · [反馈问题](https://github.com/lyk66977014/DualRoute/issues)
 
 [Android 10–12 可使用 V0.8.4-beta](https://github.com/lyk66977014/DualRoute/releases/tag/v0.8.4-beta)
 
-## V0.8.8-beta 更新
+## V0.8.9-beta 更新
 
-- 分应用列表支持按完整策略、出站或名称查看。点击共享 UID 徽标，可查看会一起变更的应用。
-- 手动配置锁可防止误改。解锁需验证身份，VPN 启停不受影响。
-- 代理 IPv6 默认关闭。代理 DNS 支持重复请求合并和短时缓存。直连与系统默认应用不受该开关限制。
-- **新导出的完整备份不加密，包含节点凭据和订阅地址。请勿上传到公开仓库或问题反馈区。**
+- 关闭代理 IPv6 时，限制也覆盖代理入口和入口解析。混合组跳过受限节点，保留原配置。Wi-Fi 与移动数据直连 IPv6 独立可用。
+- 修复混合策略组故障后无法按授权切换或恢复的问题。显式 DNS 只在指定列表内选择，优先策略不再隐式借用其他网络。
+- 点击应用先看本次 VPN 会话，再编辑策略。可以区分最近成功出口与最近一次阻断，查看共享 UID 和接管异常。
+- Wi-Fi 和移动数据可分别设置主备连通验证地址。首页区分代理测速、健康状态与出口 IP，支持隐藏最近任务卡片。
+- **完整备份含未加密的节点凭据和订阅地址，请勿上传到公开仓库或问题反馈区。**
 
 ## 可选诊断版
 
-[下载独立诊断 APK（Universal）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.8-beta/DualRoute-v0.8.8-diagnostic-universal.apk) · [诊断说明与源码](https://github.com/lyk66977014/DualRoute/blob/diagnostic-v0.8.8-beta/DIAGNOSTIC.md)
+[下载独立诊断 APK（Universal）](https://github.com/lyk66977014/DualRoute/releases/download/v0.8.9-beta/DualRoute-v0.8.9-diagnostic-universal.apk) · [诊断说明与源码](https://github.com/lyk66977014/DualRoute/blob/diagnostic-v0.8.9-beta/DIAGNOSTIC.md)
 
 日常使用请选择上方标准版。诊断版独立安装、独立配置，同一 Android 空间只能启用一个 VPN。切换服务期间受管应用可能暂时走系统网络。诊断记录默认关闭，只在本机保存，请勿公开分享原始日志。零告警不能证明所有流量均受保护。
 

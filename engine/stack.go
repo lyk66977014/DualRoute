@@ -121,6 +121,7 @@ func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
 		cancel:  cancel,
 	}
 
+	router.resetSession(ts.stackID)
 	ts.installForwarders(ctx)
 
 	ts.wg.Add(2)
@@ -128,6 +129,7 @@ func StartTunStack(router *Router, rawFd int, mtu int) (*TunStack, error) {
 	go ts.writeTunLoop(ctx)
 
 	router.running.Store(true)
+	router.syncExits()
 	logInfo(fmt.Sprintf("gVisor TunStack v0.7.0 started (fd=%d, mtu=%d)", rawFd, mtu))
 	return ts, nil
 }
@@ -150,6 +152,8 @@ func (ts *TunStack) stopInternal(clearGlobalState bool) {
 	}
 	if clearGlobalState {
 		ts.router.running.Store(false)
+		ts.router.resetSession(0)
+		ts.router.syncExits()
 	}
 	ts.cancel()
 	ts.dnsFlights.stop()
@@ -251,7 +255,7 @@ func (ts *TunStack) lookupUid(proto int, srcIP string, srcPort int, dstIP string
 }
 
 func (ts *TunStack) physProvider(kind NetKind) (PhysicalDialer, bool) {
-	pn, ok := ts.router.PhysicalNetForKind(kind)
+	pn, ok := ts.router.proxyNetForKind(kind)
 	if !ok {
 		return nil, false
 	}
@@ -274,7 +278,7 @@ func (ts *TunStack) installForwarders(ctx context.Context) {
 		}
 
 		uid := ts.lookupUid(syscall.IPPROTO_TCP, srcIP, srcPort, dstIP, dstPort)
-		policy, dec := ts.router.DecideForFlow(uid, net.ParseIP(dstIP), dstPort, isV6)
+		policy, dec := ts.router.decidePacket(ts.stackID, "TCP", uid, net.ParseIP(dstIP), dstPort, isV6)
 
 		targetStr := net.JoinHostPort(dstIP, strconv.Itoa(dstPort))
 		if !dec.Allow {
@@ -312,7 +316,7 @@ func (ts *TunStack) installForwarders(ctx context.Context) {
 		isV6 := id.LocalAddress.Len() == header.IPv6AddressSize
 
 		uid := ts.lookupUid(syscall.IPPROTO_UDP, srcIP, srcPort, dstIP, dstPort)
-		policy, dec := ts.router.DecideForFlow(uid, net.ParseIP(dstIP), dstPort, isV6)
+		policy, dec := ts.router.decidePacket(ts.stackID, "UDP", uid, net.ParseIP(dstIP), dstPort, isV6)
 
 		targetStr := net.JoinHostPort(dstIP, strconv.Itoa(dstPort))
 		if !dec.Allow {
@@ -420,8 +424,7 @@ func (ts *TunStack) handleTCP(
 	dialTimeoutCancel()
 	if err != nil {
 		if !ts.router.decisionCurrent(uid, dec) {
-			ts.router.blockedFlows.Add(1)
-			ts.router.recordUidBlocked(uid)
+			ts.router.block(uid, dec, "uid_rule_gen_cancelled_in_flight")
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
 			return
 		}
@@ -457,8 +460,7 @@ func (ts *TunStack) handleTCP(
 			}
 			if n > 0 {
 				dec.fallbackDemand.touch()
-				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
-				watch.sentBytes()
+
 				if firstWrite {
 					if !ts.router.decisionCurrent(uid, dec) {
 						return
@@ -466,7 +468,15 @@ func (ts *TunStack) handleTCP(
 					firstWrite = false
 					watch.sentRequest(15 * time.Second)
 				}
-				if _, werr := upstream.Write(buf[:n]); werr != nil {
+				written, werr := upstream.Write(buf[:n])
+				if written > 0 {
+					watch.sentBytes()
+					ts.router.transfer(uid, dec, written, false)
+				}
+				if werr == nil && written != n {
+					werr = io.ErrShortWrite
+				}
+				if werr != nil {
 					watch.transportError(werr, "upstream_write")
 					break
 				}
@@ -485,6 +495,7 @@ func (ts *TunStack) handleTCP(
 		bp := tcpBufPool.Get().(*[]byte)
 		defer tcpBufPool.Put(bp)
 		buf := *bp
+		firstReply := true
 		for {
 			n, rerr := upstream.Read(buf)
 			if n > 0 {
@@ -495,7 +506,8 @@ func (ts *TunStack) handleTCP(
 			}
 			if n > 0 {
 				dec.fallbackDemand.touch()
-				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				ts.router.transfer(uid, dec, n, firstReply)
+				firstReply = false
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break
 				}
@@ -562,6 +574,7 @@ func (ts *TunStack) handleUDP(
 	}
 
 	if !outbound.SupportsUDP() {
+		ts.router.block(uid, dec, "proxy_udp_unsupported_fail_closed")
 		ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "proxy_udp_unsupported_fail_closed")
 		return
 	}
@@ -576,12 +589,12 @@ func (ts *TunStack) handleUDP(
 	ts.router.EndFlowDial(dialID)
 	if err != nil {
 		if !ts.router.decisionCurrent(uid, dec) {
-			ts.router.blockedFlows.Add(1)
-			ts.router.recordUidBlocked(uid)
+			ts.router.block(uid, dec, "uid_rule_gen_cancelled_in_flight")
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "uid_rule_gen_cancelled_in_flight")
 			return
 		}
 		if errors.Is(err, ErrUdpUnsupported) {
+			ts.router.block(uid, dec, "proxy_udp_unsupported_fail_closed")
 			ts.router.RecordEvent(protoLabel, uid, policy, targetAddr, "DENY", "proxy_udp_unsupported_fail_closed")
 			return
 		}
@@ -623,8 +636,7 @@ func (ts *TunStack) handleUDP(
 			}
 			if n > 0 {
 				dec.fallbackDemand.touch()
-				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
-				watch.sentBytes()
+
 				if firstWrite {
 					if !ts.router.decisionCurrent(uid, dec) {
 						return
@@ -632,7 +644,15 @@ func (ts *TunStack) handleUDP(
 					firstWrite = false
 					watch.sentRequest(0)
 				}
-				if _, werr := upstream.Write(buf[:n]); werr != nil {
+				written, werr := upstream.Write(buf[:n])
+				if written > 0 {
+					watch.sentBytes()
+					ts.router.transfer(uid, dec, written, false)
+				}
+				if werr == nil && written != n {
+					werr = io.ErrShortWrite
+				}
+				if werr != nil {
 					watch.transportError(werr, "upstream_write")
 					break
 				}
@@ -650,6 +670,7 @@ func (ts *TunStack) handleUDP(
 		bp := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bp)
 		buf := *bp
+		firstReply := true
 		for {
 			_ = upstream.SetReadDeadline(time.Now().Add(timeout))
 			n, rerr := upstream.Read(buf)
@@ -661,7 +682,8 @@ func (ts *TunStack) handleUDP(
 			}
 			if n > 0 {
 				dec.fallbackDemand.touch()
-				ts.router.AddBytesForUID(uid, dec.Kind, int64(n))
+				ts.router.transfer(uid, dec, n, firstReply)
+				firstReply = false
 				if _, werr := client.Write(buf[:n]); werr != nil {
 					break
 				}

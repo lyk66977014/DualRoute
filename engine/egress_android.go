@@ -83,6 +83,7 @@ func newAndroidPhysicalDialer(kind NetKind, phys PhysicalNet) PhysicalDialer {
 func (d *androidPhysicalDialer) NetKind() NetKind     { return d.kind }
 func (d *androidPhysicalDialer) NetHandle() uint64    { return d.net.Handle }
 func (d *androidPhysicalDialer) DnsServers() []string { return d.net.Dns }
+func (d *androidPhysicalDialer) explicitDNS() bool    { return d.net.ExplicitDNS }
 func (d *androidPhysicalDialer) HasV4() bool          { return d.net.HasV4 }
 func (d *androidPhysicalDialer) HasV6() bool          { return d.net.HasV6 }
 

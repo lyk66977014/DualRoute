@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,9 +36,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Hub
@@ -248,10 +247,16 @@ internal fun NodesScreen(
 
     val defaultExpanded = nodeSections.size <= 1
     val anyExpanded = nodeSections.any { expandedSections[it.key] ?: defaultExpanded }
+    val motions = buildMap {
+        for (section in nodeSections) {
+            put(section.key, androidx.compose.runtime.key(section.key) {
+                sectionMotion(expandedSections[section.key] ?: defaultExpanded, section.nodes.size)
+            })
+        }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
         // Quick import bar
@@ -300,6 +305,7 @@ internal fun NodesScreen(
 
         // Proxy Groups section
         item(key = "groups_header") {
+            Spacer(Modifier.height(12.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -327,6 +333,7 @@ internal fun NodesScreen(
 
         if (groups.isEmpty()) {
             item(key = "groups_hint") {
+                Spacer(Modifier.height(12.dp))
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -342,10 +349,16 @@ internal fun NodesScreen(
             }
         } else {
             items(groups, key = { "grp_${it.id}" }) { grp ->
+                Spacer(Modifier.height(12.dp))
                 val resolvedIds = remember(grp, nodes, runtimePair.third) {
                     resolveGroupNodeIds(grp, nodes, runtimePair.third)
                 }
-                val topNode = resolvedIds.firstOrNull()?.let { nodeById[it] }
+                val v6 = LocalProbeUi.current.settings.proxyIpv6Enabled
+                val usable = remember(resolvedIds, nodeById, v6) {
+                    resolvedIds.filterNot { com.dualroute.app.model.proxyRestriction(nodeById[it]?.host.orEmpty(), v6) != null }
+                }
+                val skipped = resolvedIds.size - usable.size
+                val topNode = usable.firstOrNull()?.let { nodeById[it] }
                 val topH = topNode?.let { nodeHealth["WIFI:node:${it.id}"] ?: nodeHealth["CELLULAR:node:${it.id}"] }
                 Card(
                     shape = RoundedCornerShape(18.dp),
@@ -386,11 +399,14 @@ internal fun NodesScreen(
                                     )
                                 }
                             }
+                            if (skipped > 0) remember(resolvedIds, nodeById, v6) {
+                                com.dualroute.app.model.groupAvailability(resolvedIds.mapNotNull { nodeById[it]?.host }, v6)
+                            }?.let { V6Notice(it) }
                             val summary = if (topNode != null) {
                                 val lat = topH?.let { " (${healthLabel(it)})" } ?: ""
                                 "参考排序 · ${topNode.name}$lat · 共 ${resolvedIds.size} 节点"
                             } else {
-                                "当前无匹配节点（请检查订阅或正则）"
+                                if (skipped > 0) "当前没有兼容节点" else "当前无匹配节点（请检查订阅或正则）"
                             }
                             Text(
                                 summary,
@@ -425,6 +441,7 @@ internal fun NodesScreen(
 
         // Action header row
         item(key = "nodes_header") {
+            Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -511,6 +528,7 @@ internal fun NodesScreen(
 
         if (nodes.isEmpty()) {
             item(key = "nodes_empty") {
+                Spacer(Modifier.height(12.dp))
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -554,32 +572,20 @@ internal fun NodesScreen(
             }
         } else {
             nodeSections.forEach { section ->
+                val motion = motions.getValue(section.key)
                 val isExpanded = expandedSections[section.key] ?: defaultExpanded
                 val healthyCount = section.nodes.count { n ->
                     val h = nodeHealth["WIFI:node:${n.id}"] ?: nodeHealth["CELLULAR:node:${n.id}"]
                     h?.status == "HEALTHY"
                 }
                 item(key = "sec_hdr_${section.key}") {
-                    val angle by animateFloatAsState(if (isExpanded) 180f else 0f, tween(205), label = "fold")
-                    Card(
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isExpanded) {
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
-                            },
-                        ),
-                        modifier = Modifier.animateItem(placementSpec = tween(205))
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { expandedSections[section.key] = !isExpanded },
-                    ) {
+                    SectionHeaderSurface(motion, Modifier.padding(top = 8.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable { expandedSections[section.key] = !isExpanded }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                         ) {
                             Row(
@@ -636,141 +642,135 @@ internal fun NodesScreen(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.Rounded.ExpandMore,
-                                    modifier = Modifier.graphicsLayer { rotationZ = angle },
-                                    contentDescription = if (isExpanded) "收起" else "展开",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                FoldArrow(motion, isExpanded)
                             }
                         }
                     }
                 }
 
-                if (isExpanded) {
-                    items(section.nodes, key = { it.id }) { node ->
-                        val wifiH = nodeHealth["WIFI:node:${node.id}"]
-                        val cellH = nodeHealth["CELLULAR:node:${node.id}"]
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier.animateItem(placementSpec = tween(205))
-                                .fillMaxWidth()
-                                .padding(start = 6.dp),
+                val shown = motion.count
+                itemsIndexed(section.nodes.subList(0, shown), key = { _, node -> node.id }) { index, node ->
+                    val wifiH = nodeHealth["WIFI:node:${node.id}"]
+                    val cellH = nodeHealth["CELLULAR:node:${node.id}"]
+                    Column(Modifier.fillMaxWidth().sectionBody(motion, index)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(16.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                Icons.Rounded.Hub,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        node.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                    ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Hub,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            node.protocolBadgeZh,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            node.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
-                                    }
-                                }
-                                Spacer(Modifier.height(2.dp))
-                                val detailMeta = buildString {
-                                    if (node.isInfoPlaceholder) {
-                                        append("订阅提示项")
-                                    } else {
-                                        append(node.maskedEndpoint)
-                                        if (node.protocol != ProxyProtocol.HTTP && node.udpEnabled) {
-                                            append(" · UDP+TCP")
-                                        } else {
-                                            append(" · 仅 TCP")
+                                        Spacer(Modifier.width(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                        ) {
+                                            Text(
+                                                node.protocolBadgeZh,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
                                         }
                                     }
-                                    if (node.subscriptionName.isNotBlank()) {
-                                        append(" · 订阅:${node.subscriptionName}")
-                                    } else if (node.protocol == ProxyProtocol.VLESS && node.flow.isNotBlank()) {
-                                        append(" · ${node.flow}")
-                                    } else if (node.protocol == ProxyProtocol.HYSTERIA2 && node.hy2Obfs.isNotBlank()) {
-                                        append(" · ${node.hy2Obfs}")
-                                    } else if (node.protocol == ProxyProtocol.SHADOWSOCKS && node.encryption.isNotBlank()) {
-                                        append(" · ${node.encryption}")
+                                    Spacer(Modifier.height(2.dp))
+                                    com.dualroute.app.model.proxyRestriction(node.host, LocalProbeUi.current.settings.proxyIpv6Enabled)?.let { V6Notice(it) }
+                                    val detailMeta = buildString {
+                                        if (node.isInfoPlaceholder) {
+                                            append("订阅提示项")
+                                        } else {
+                                            append(node.maskedEndpoint)
+                                            if (node.protocol != ProxyProtocol.HTTP && node.udpEnabled) {
+                                                append(" · UDP+TCP")
+                                            } else {
+                                                append(" · 仅 TCP")
+                                            }
+                                        }
+                                        if (node.subscriptionName.isNotBlank()) {
+                                            append(" · 订阅:${node.subscriptionName}")
+                                        } else if (node.protocol == ProxyProtocol.VLESS && node.flow.isNotBlank()) {
+                                            append(" · ${node.flow}")
+                                        } else if (node.protocol == ProxyProtocol.HYSTERIA2 && node.hy2Obfs.isNotBlank()) {
+                                            append(" · ${node.hy2Obfs}")
+                                        } else if (node.protocol == ProxyProtocol.SHADOWSOCKS && node.encryption.isNotBlank()) {
+                                            append(" · ${node.encryption}")
+                                        }
+                                    }
+                                    Text(
+                                        detailMeta,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (!node.isInfoPlaceholder) {
+                                    IconButton(enabled = serviceRunning, onClick = { onProbeNode(node.id) }) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "测试此节点", modifier = Modifier.size(20.dp))
                                     }
                                 }
-                                Text(
-                                    detailMeta,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                CatalogMenu(CatalogKind.NODE, node.id, node.name, usage,
+                                    edit = { editingNode = node; showEditor = true },
+                                    delete = { onDeleteNode(node.id) })
                             }
-                            if (!node.isInfoPlaceholder) {
-                                IconButton(enabled = serviceRunning, onClick = { onProbeNode(node.id) }) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = "测试此节点", modifier = Modifier.size(20.dp))
+                            if (wifiH != null || cellH != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    wifiH?.let {
+                                        val isBad = !it.manualSample && it.status == "UNHEALTHY"
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                                        ) {
+                                            Text(
+                                                "Wi-Fi · ${healthLabel(it)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isBad) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                    cellH?.let {
+                                        val isBad = !it.manualSample && it.status == "UNHEALTHY"
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
+                                        ) {
+                                            Text(
+                                                "数据 · ${healthLabel(it)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isBad) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            CatalogMenu(CatalogKind.NODE, node.id, node.name, usage,
-                                edit = { editingNode = node; showEditor = true },
-                                delete = { onDeleteNode(node.id) })
                         }
-                        if (wifiH != null || cellH != null) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                wifiH?.let {
-                                    val isBad = !it.manualSample && it.status == "UNHEALTHY"
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-                                    ) {
-                                        Text(
-                                            "Wi-Fi · ${healthLabel(it)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = if (isBad) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
-                                    }
-                                }
-                                cellH?.let {
-                                    val isBad = !it.manualSample && it.status == "UNHEALTHY"
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (isBad) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
-                                    ) {
-                                        Text(
-                                            "数据 · ${healthLabel(it)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = if (isBad) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                        if (index < shown - 1) HorizontalDivider(
+                            modifier = Modifier.padding(start = 48.dp, end = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        )
                     }
                 }
             }
@@ -2173,6 +2173,7 @@ fun NodePickerInline(
     val direct = outbound?.type == OutboundType.DIRECT
     val group = groups.firstOrNull { it.refId == id }
     val node = nodes.firstOrNull { it.id == id }
+    val ipv6 = LocalProbeUi.current.settings.proxyIpv6Enabled
     val colors = MaterialTheme.colorScheme
     val selected = when {
         direct -> "直连"
@@ -2223,7 +2224,10 @@ fun NodePickerInline(
                 Column(Modifier.weight(1f)) {
                     Text(detail, style = MaterialTheme.typography.titleSmall)
                     if (pending == null) {
-                        val sub = group?.mode?.labelZh ?: node?.subscriptionName.orEmpty()
+                        val sub = group?.let { remember(it, nodes, ipv6) { com.dualroute.app.model.groupPickerSubtitle(it, nodes, ipv6) } } ?: listOfNotNull(
+                            com.dualroute.app.model.proxyRestriction(node?.host.orEmpty(), ipv6),
+                            node?.subscriptionName?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
                         if (sub.isNotBlank()) Text(sub, style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
@@ -2237,9 +2241,9 @@ fun NodePickerInline(
     }
     if (picker.isEmpty()) return
     var query by remember { mutableStateOf("") }
-    val options = remember(picker, nodes, groups) {
-        if (picker == "策略组") groups.map { Triple(it.refId, it.name, it.mode.labelZh) }
-        else nodes.filterNot { it.isInfoPlaceholder }.map { Triple(it.id, it.name, listOf(it.subscriptionName, it.protocolBadgeZh).filter(String::isNotBlank).joinToString(" · ")) }
+    val options = remember(picker, nodes, groups, ipv6) {
+        if (picker == "策略组") groups.map { Triple(it.refId, it.name, com.dualroute.app.model.groupPickerSubtitle(it, nodes, ipv6)) }
+        else nodes.filterNot { it.isInfoPlaceholder }.map { Triple(it.id, it.name, listOfNotNull(com.dualroute.app.model.proxyRestriction(it.host, ipv6), it.subscriptionName, it.protocolBadgeZh).filter(String::isNotBlank).joinToString(" · ")) }
     }
     AlertDialog(
         onDismissRequest = { picker = "" },
@@ -2295,6 +2299,7 @@ private fun MultiNodeSelectorDialog(
         }
     }
 
+    val ipv6 = LocalProbeUi.current.settings.proxyIpv6Enabled
     val filteredNodes = remember(nodes, search) {
         val q = search.trim()
         val realFirst = nodes.filterNot { it.isInfoPlaceholder }
@@ -2468,6 +2473,7 @@ private fun MultiNodeSelectorDialog(
                                     }
                                 }
                                 val subLine = buildString {
+                                    com.dualroute.app.model.proxyRestriction(n.host, ipv6)?.let { append("$it · ") }
                                     append(n.protocolBadgeZh)
                                     if (n.subscriptionName.isNotBlank()) append(" · ${n.subscriptionName}")
                                     if (h != null) append(" · ${healthLabel(h)}")
@@ -2531,5 +2537,6 @@ internal fun liveHealthLabel(h: ProxyHealthUi): String = when (h.status) {
     "DEGRADED" -> "检测中"
     "RECOVERING" -> "恢复稳态中"
     "UNHEALTHY" -> "故障"
+    "UNKNOWN" -> "待测"
     else -> h.status
 }

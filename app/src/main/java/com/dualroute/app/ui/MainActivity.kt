@@ -1,5 +1,6 @@
 package com.dualroute.app.ui
 
+import androidx.core.content.edit
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -203,7 +204,7 @@ class MainActivity : ComponentActivity() {
 
     private var prompt: CancellationSignal? = null
 
-    private fun toggleLock(expectedLocked: Boolean) {
+    private fun toggleLock(expectedLocked: Boolean, afterUnlock: () -> Unit = {}) {
         if (prompt != null || expectedLocked != ConfigLock.locked.value) return
         fun message(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
         val methods = BiometricManager.Authenticators.BIOMETRIC_STRONG or
@@ -232,7 +233,10 @@ class MainActivity : ComponentActivity() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                         if (prompt !== request || request.isCanceled || isFinishing || isDestroyed) return
                         prompt = null
-                        message(if (ConfigLock.change(true, false)) "配置已解锁" else "解锁失败，请重试")
+                        if (ConfigLock.change(true, false)) {
+                            afterUnlock()
+                            message("配置已解锁")
+                        } else message("解锁失败，请重试")
                     }
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                         if (prompt !== request) return
@@ -301,11 +305,20 @@ class MainActivity : ComponentActivity() {
             DualRouteTheme {
                 val locked by ConfigLock.locked.collectAsState()
                 val tab = remember { mutableIntStateOf(0) }
+                // Publish the target only after authentication AND successful lock persistence.
+                val pendingEdit = remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(locked, tab.intValue) {
+                    if (locked || tab.intValue != 1) pendingEdit.value = null
+                }
                 androidx.compose.runtime.key(locked) {
                     DualRouteApp(
                         locked = locked,
                         tab = tab,
                         onLockClick = { toggleLock(locked) },
+                        pendingEdit = pendingEdit,
+                        unlockToEdit = { pkg ->
+                            toggleLock(true) { if (tab.intValue == 1) pendingEdit.value = pkg }
+                        },
                         policyStore = policyStore,
                         nodeStore = nodeStore,
                         onToggleService = { start ->
@@ -420,6 +433,7 @@ private data class RawInstalledApp(
 )
 
 private data class RestartBannerState(
+    val failedPackages: Set<String> = emptySet(),
     val running: Boolean = false,
     val pending: Boolean = false,
     val reason: String? = null,
@@ -434,6 +448,8 @@ private data class RestartBannerState(
 private fun DualRouteApp(
     locked: Boolean,
     tab: androidx.compose.runtime.MutableIntState,
+    pendingEdit: androidx.compose.runtime.MutableState<String?>,
+    unlockToEdit: (String) -> Unit,
     onLockClick: () -> Unit,
     policyStore: PolicyStore,
     nodeStore: ProxyNodeStore,
@@ -446,7 +462,8 @@ private fun DualRouteApp(
     loadRawInstalledApps: suspend (includeSystemLabels: Boolean, managedPackages: Set<String>) -> List<RawInstalledApp>,
 ) {
     val context = LocalContext.current
-    val settings by policyStore.settingsFlow.collectAsState(initial = AppSettings())
+    val loadedSettings by policyStore.settingsFlow.collectAsState(initial = null)
+    val settings = loadedSettings ?: AppSettings()
     val proxyNodes by nodeStore.nodesFlow.collectAsState()
     val proxyGroups by nodeStore.groupsFlow.collectAsState()
     val subscriptions by nodeStore.subscriptionsFlow.collectAsState()
@@ -455,6 +472,7 @@ private fun DualRouteApp(
         DualRouteVpnService.uiState
             .map {
                 RestartBannerState(
+                    failedPackages = it.failedPolicies.keys,
                     running = it.running,
                     pending = it.pendingConfigRestart,
                     reason = it.pendingConfigRestartReason,
@@ -584,8 +602,8 @@ private fun DualRouteApp(
         onDispose { context.unregisterReceiver(receiver) }
     }
     val appLoadKey = appRevision to settings.showSystemApps
-    LaunchedEffect(appLoadKey, visible) {
-        if (!visible || loadedAppsKey == appLoadKey) return@LaunchedEffect
+    LaunchedEffect(appLoadKey, visible, loadedSettings != null) {
+        if (!visible || loadedSettings == null || loadedAppsKey == appLoadKey) return@LaunchedEffect
         try {
             if (loadedAppsKey != null && !refreshingApps) kotlinx.coroutines.delay(300)
             val result = loadRawInstalledApps(settings.showSystemApps, settings.rules.keys)
@@ -684,6 +702,37 @@ private fun DualRouteApp(
         rawApps.associate { it.uid to it.label }
     }
 
+    var probeEditor by remember(locked) { mutableStateOf<Int?>(null) }
+    val recent = remember(context) { context as? android.app.Activity }
+    LaunchedEffect(recent) {
+        policyStore.settingsFlow.map { it.hideRecent }.distinctUntilChanged().collect { hide ->
+            val activity = recent ?: return@collect
+            val ok = runCatching {
+                val manager = activity.getSystemService(android.app.ActivityManager::class.java)
+                val task = manager.appTasks.firstOrNull { it.taskInfo.taskId == activity.taskId }
+                task?.setExcludeFromRecents(hide)
+                task != null
+            }.getOrDefault(false)
+            if (!ok && hide) snackbarHostState.showSnackbar("系统未能隐藏最近任务卡片")
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalProbeUi provides ProbeUi(settings, locked, restartBanner.pending) { probeEditor = it }
+    ) {
+    probeEditor?.let { index ->
+        val close = { probeEditor = null }
+        if (index == 2 && !locked) ProxyEditor(settings, close) { url, minutes ->
+            scope.launch {
+                policyStore.setProbeOptions(url, minutes)
+                onConfigChanged("代理检测设置已更新")
+            }
+        } else LinkEditor(index, settings, locked, close) { pair ->
+            scope.launch {
+                policyStore.setLinks(index == 1, pair)
+                onConfigChanged("连通验证设置已更新")
+            }
+        }
+    }
     Scaffold(
         snackbarHost = {
             SnackbarHost(snackbarHostState) { data ->
@@ -937,6 +986,8 @@ private fun DualRouteApp(
         ) { page ->
             when (page) {
                 0 -> HomeScreen(
+                    apps = apps,
+                    retry = { onRequestApplyConfig(null, null) },
                     canProbe = !locked && !restartBanner.pending,
                     settings = settings,
                     onToggle = onToggleService,
@@ -945,9 +996,14 @@ private fun DualRouteApp(
                     onGoNodes = { selectedTab = 2 },
                 )
                 1 -> AppsScreen(
+                    failedPackages = restartBanner.failedPackages,
+                    clockActive = visible && selectedTab == 1,
                     uidPeers = peers,
                     locked = locked,
                     onUnlock = onLockClick,
+                    unlockToEdit = unlockToEdit,
+                    pendingEdit = pendingEdit,
+                    appsReady = loadedSettings != null && loadedAppsKey == appLoadKey,
                     apps = apps,
                     proxyNodes = proxyNodes,
                     proxyGroups = proxyGroups,
@@ -1130,9 +1186,11 @@ private fun DualRouteApp(
                 4 -> if (locked) {
                     LockedSettings(settings, onLockClick)
                 } else SettingsScreen(
-                    onProbeOptions = { url, minutes -> scope.launch {
-                        policyStore.setProbeOptions(url, minutes)
-                        onConfigChanged("代理检测设置已更新")
+                    onHideRecent = { value -> scope.launch {
+                        runCatching { policyStore.setHideRecent(value) }.onFailure {
+                            if (it is kotlinx.coroutines.CancellationException) throw it
+                            snackbarHostState.showSnackbar("最近任务设置未保存，请重试")
+                        }
                     } },
                     settings = settings,
                     onToggleResetFallback = { enabled ->
@@ -1210,6 +1268,7 @@ private fun DualRouteApp(
         }
     }
 
+    }
     val confirmReq = restartBanner.pendingAllowlistConfirmation
     if (confirmReq != null) {
         AlertDialog(
@@ -1244,6 +1303,8 @@ private fun DualRouteApp(
 }
 
 private data class HomeHeaderAndNetSlice(
+    val managedCount: Int = 0,
+    val failures: Map<String, AppNetworkPolicy> = emptyMap(),
     val appliedDns: com.dualroute.app.vpn.AppliedDns? = null,
     val running: Boolean = false,
     val statusText: String = "未运行",
@@ -1267,6 +1328,8 @@ private data class HomeMetricsSlice(
 
 @Composable
 private fun HomeScreen(
+    apps: List<InstalledAppItem>,
+    retry: () -> Unit,
     canProbe: Boolean,
     settings: AppSettings,
     onToggle: (Boolean) -> Unit,
@@ -1282,6 +1345,8 @@ private fun HomeScreen(
         DualRouteVpnService.uiState
             .map {
                 HomeHeaderAndNetSlice(
+                    managedCount = it.managedAppCount,
+                    failures = it.failedPolicies,
                     running = it.running,
                     statusText = it.statusText,
                     lastError = it.lastError,
@@ -1406,6 +1471,12 @@ private fun HomeScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (state.running && state.failures.isNotEmpty()) {
+            item(key = "coverage-warning") {
+                CoverageWarning(state.managedCount, state.failures, apps, canProbe, retry)
             }
         }
 
@@ -1729,7 +1800,7 @@ private fun PhysicalNetCard(
                     if (sigText != null) {
                         SmallTag(sigText)
                     }
-                    if (!isCellular && info.interfaceName.isNotBlank()) SmallTag(info.interfaceName)
+                    if (info.interfaceName.isNotBlank()) SmallTag(info.interfaceName)
                     if (info.effectiveHasV4) {
                         val v4Lbl = if (info.v4Reachable == true) "IPv4 ✓" else "IPv4"
                         AccentTag(v4Lbl, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
@@ -1739,7 +1810,7 @@ private fun PhysicalNetCard(
                         AccentTag(v6Lbl, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
                     }
                     if (extraTag != null) SmallTag(extraTag)
-                    if (info.validatedByProbe) SmallTag("204探针")
+                    LinkBadge(info, isCellular)
                     if (showSsidAction) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -1767,7 +1838,7 @@ private fun PhysicalNetCard(
                 val dnsText = overrideDnsLabel ?: info.dnsServers.take(2).joinToString(", ").ifEmpty { "自动回退" }
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     LinkDetail("公网", publicIp, if (showRegion) info.publicRegion else "", showRegion)
-                    LinkDetail("本机", localIp, if (isCellular) info.interfaceName else "")
+                    LinkDetail("本机", localIp, "")
                     LinkDetail("DNS", dnsText)
                 }
             }
@@ -1796,6 +1867,8 @@ private fun ProxyExitRow(node: BoundNodeLabel, health: ProxyHealthUi?, onOpenNod
     val colors = MaterialTheme.colorScheme
     val failed = health?.status == "UNHEALTHY" && !health.manualSample
     val measured = health?.exitChecked == true
+    var detail by remember(node.healthKey, node.restriction) { mutableStateOf<Int?>(null) }
+    detail?.let { ProxyDetails(node, health, it == 1) { detail = null } }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1821,20 +1894,25 @@ private fun ProxyExitRow(node: BoundNodeLabel, health: ProxyHealthUi?, onOpenNod
                     node.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                AccentTag(
-                    text = health?.let { if (it.manualFailed) liveHealthLabel(it) else healthLabel(it) } ?: "待测",
-                    container = when {
-                        failed -> colors.errorContainer
-                        health?.status == "HEALTHY" -> colors.primaryContainer
-                        else -> colors.surfaceContainerHighest
-                    },
-                    content = when {
-                        failed -> colors.onErrorContainer
-                        health?.status == "HEALTHY" -> colors.onPrimaryContainer
-                        else -> colors.onSurfaceVariant
-                    },
-                )
+                if (node.restriction != null) V6Notice(node.restriction)
+                else Column(Modifier.clickable { detail = 0 }, horizontalAlignment = Alignment.End) {
+                    AccentTag(
+                        text = health?.let { if (it.manualFailed) liveHealthLabel(it) else healthLabel(it) } ?: "待测",
+                        container = when {
+                            failed -> colors.errorContainer
+                            health?.status == "HEALTHY" -> colors.primaryContainer
+                            else -> colors.surfaceContainerHighest
+                        },
+                        content = when {
+                            failed -> colors.onErrorContainer
+                            health?.status == "HEALTHY" -> colors.onPrimaryContainer
+                            else -> colors.onSurfaceVariant
+                        },
+                    )
+                    health?.latencyAt?.takeIf { it > 0 }?.let { SampleTime(it) }
+                }
             }
+            if (node.restriction != null) return@Column
             if (health?.manualFailed == true) {
                 Text("上次测速失败", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
@@ -1844,18 +1922,20 @@ private fun ProxyExitRow(node: BoundNodeLabel, health: ProxyHealthUi?, onOpenNod
                     if (health.exitIpv6.isNotBlank()) add("IPv6  " + shortIpv6(health.exitIpv6))
                 }
             }
-            if (addresses.isEmpty()) {
-                Text(
-                    if (measured || failed) "暂未获取出口 IP" else "出口 IP 待检测",
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                )
-            } else {
-                addresses.forEachIndexed { index, address ->
-                    val loc = health?.exitLoc.orEmpty()
+            Column(Modifier.fillMaxWidth().clickable { detail = 1 }) {
+                if (addresses.isEmpty()) {
                     Text(
-                        (if (failed) "上次 " else "") + address + if (index == 0 && loc.isNotBlank()) " · $loc" else "",
+                        exitStatus(health),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     )
+                } else {
+                    addresses.forEachIndexed { index, address ->
+                        val loc = health?.exitLoc.orEmpty()
+                        Text(
+                            (if (failed) "上次 " else "") + address + if (index == 0 && loc.isNotBlank()) " · $loc" else "",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -2035,9 +2115,14 @@ private fun SmallTag(text: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppsScreen(
+    failedPackages: Set<String>,
+    clockActive: Boolean,
     uidPeers: Map<String, List<String>>,
     locked: Boolean,
     onUnlock: () -> Unit,
+    unlockToEdit: (String) -> Unit,
+    pendingEdit: androidx.compose.runtime.MutableState<String?>,
+    appsReady: Boolean,
     apps: List<InstalledAppItem>,
     proxyNodes: List<ProxyNodeConfig>,
     proxyGroups: List<ProxyGroupConfig>,
@@ -2051,9 +2136,16 @@ private fun AppsScreen(
     onDeleteTemplate: suspend (String) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    val minuteClock = androidx.compose.runtime.produceState(System.currentTimeMillis(), clockActive) {
+        while (clockActive) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
     var category by remember { mutableStateOf(AppCategory.ALL) }
     var subfilter by remember { mutableStateOf<AppNetworkPolicy?>(null) }
     var sharedPackage by remember { mutableStateOf<String?>(null) }
+    var sessionPackage by remember { mutableStateOf<String?>(null) }
     var editingApp by remember { mutableStateOf<InstalledAppItem?>(null) }
     var batchMode by remember { mutableStateOf(false) }
     var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -2098,6 +2190,13 @@ private fun AppsScreen(
         }
     }
     val sections = remember(filtered, mode) { groupApps(filtered, mode) }
+    fun isOpen(group: AppRoutingRule, count: Int) =
+        folds[group] ?: (query.isNotBlank() || sections.size == 1 || count <= 5)
+    val motions = buildMap {
+        for ((group, members) in sections) if (group != null) {
+            put(group, androidx.compose.runtime.key(group) { sectionMotion(isOpen(group, members.size), members.size) })
+        }
+    }
     val visibleIds = remember(filtered) { filtered.mapTo(HashSet()) { it.packageName } }
     val hiddenSelection = selectedPkgs.count { it !in visibleIds }
 
@@ -2193,7 +2292,7 @@ private fun AppsScreen(
             mode = mode,
             onMode = {
                 mode = it
-                if (!locked) displayPrefs.edit().putString("mode", it.name).apply()
+                if (!locked) displayPrefs.edit { putString("mode", it.name) }
             },
             onCategorySelected = {
                 category = it
@@ -2217,8 +2316,10 @@ private fun AppsScreen(
                 },
             ) {
                 sections.forEach { (group, members) ->
-                    if (group != null) {
-                        val expanded = folds[group] ?: (query.isNotBlank() || sections.size == 1 || members.size <= 5)
+                    val motion = group?.let { motions.getValue(it) }
+                    val shown = motion?.count ?: members.size
+                    if (group != null && motion != null) {
+                        val expanded = isOpen(group, members.size)
                         item(key = "section:" + members.first().packageName) {
                             val ids = remember(members) { members.mapTo(hashSetOf()) { it.packageName } }
                             val hints = remember(members, probeMinutes) {
@@ -2226,7 +2327,7 @@ private fun AppsScreen(
                             }
                             val hint = if (hints.size > 1) "回退设置不同" else hints.firstOrNull()
                             val detail = listOfNotNull("${members.size} 个应用", hint).joinToString(" · ")
-                            AppSectionHeader(group, referenceNames, expanded, detail, locked,
+                            AppSectionHeader(group, referenceNames, expanded, motion, detail, locked,
                                 selectedPkgs.containsAll(ids), toggle = { folds[group] = !expanded },
                                 select = {
                                     if (!locked) {
@@ -2235,9 +2336,8 @@ private fun AppsScreen(
                                     }
                                 })
                         }
-                        if (!expanded) return@forEach
                     }
-                    itemsIndexed(members, key = { _, app -> app.packageName }) { index, app ->
+                    itemsIndexed(members.subList(0, shown), key = { _, app -> app.packageName }) { index, app ->
                         val checked = app.packageName in selectedPkgs
                         val toggleSelection = {
                             selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
@@ -2245,11 +2345,11 @@ private fun AppsScreen(
                         val summary = remember(app.rule, referenceNames) {
                             summarizeAppPolicy(app.rule, true, referenceNames)
                         }
-                        val last = index == members.lastIndex
-                        val card = if (group == null) Modifier else Modifier.padding(horizontal = 12.dp)
-                            .then(if (last) Modifier.clip(RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp)) else Modifier)
+                        val last = index == shown - 1
+                        val card = if (motion == null) Modifier.animateItem() else Modifier.padding(horizontal = 12.dp)
+                            .sectionBody(motion, index)
                             .background(colors.surfaceContainerLow)
-                        Column(Modifier.animateItem().then(card)) {
+                        Column(card) {
                             ListItem(
                                 headlineContent = {
                                     Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2260,11 +2360,14 @@ private fun AppsScreen(
                                             app.packageName, style = MaterialTheme.typography.bodySmall,
                                             color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                         )
+                                        if (app.packageName in failedPackages) Text(
+                                            "未能加入 VPN 名单", style = MaterialTheme.typography.labelSmall, color = colors.error,
+                                        )
                                         if (app.sharedCount > 1) SharedUidChip(app) {
                                             sharedPackage = app.packageName
                                         }
                                         if (group == null) PolicyPills(app.policy, summary)
-                                        if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid)
+                                        if (app.policy != AppNetworkPolicy.SYSTEM_DEFAULT) AppLiveTrafficLine(uid = app.uid, clock = minuteClock)
                                     }
                                 },
                                 leadingContent = {
@@ -2276,7 +2379,9 @@ private fun AppsScreen(
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier.clickable {
                                     when {
-                                        locked || !batchMode -> editingApp = app
+                                        locked || !batchMode -> {
+                                            sessionPackage = app.packageName
+                                        }
                                         checked -> batchEditorSelection = selectedPkgs
                                         else -> toggleSelection()
                                     }
@@ -2303,6 +2408,28 @@ private fun AppsScreen(
         }
     }
 
+    LaunchedEffect(locked, appsReady, pendingEdit.value) {
+        val pkg = pendingEdit.value ?: return@LaunchedEffect
+        if (!locked && appsReady) {
+            pendingEdit.value = null
+            editingApp = apps.firstOrNull { it.packageName == pkg }
+        }
+    }
+    sessionPackage?.let { pkg ->
+        val app = apps.firstOrNull { it.packageName == pkg }
+        if (app == null) {
+            LaunchedEffect(pkg) { sessionPackage = null }
+        } else {
+            AppSessionSheet(app, referenceNames, locked, { sessionPackage = null }, {
+                if (locked) {
+                    unlockToEdit(pkg)
+                } else {
+                    editingApp = app
+                    sessionPackage = null
+                }
+            })
+        }
+    }
     if (locked) {
         editingApp?.let { app ->
             LockedRules(app.label, listOf(app.packageName to app.rule), referenceNames, probeMinutes, false, onUnlock) { editingApp = null }
@@ -2382,7 +2509,7 @@ private fun AppsScreen(
 }
 
 @Composable
-private fun AppLiveTrafficLine(uid: Int) {
+private fun AppLiveTrafficLine(uid: Int, clock: androidx.compose.runtime.State<Long>) {
     val uStat by remember(uid) {
         DualRouteVpnService.uiState
             .map { if (it.running) it.stats.uidStats[uid] else null }
@@ -2390,8 +2517,9 @@ private fun AppLiveTrafficLine(uid: Int) {
     }.collectAsState(initial = null)
     val stat = uStat ?: return
     if (stat.wifiBytes <= 0 && stat.cellularBytes <= 0 && stat.blockedFlows <= 0) return
+    val elapsed = if (stat.lastExitAt > 0) age(stat.lastExitAt, clock.value) else ""
     val liveSummary = buildString {
-        if (stat.lastExit.isNotEmpty()) append("当前 ${exitLabelZh(stat.lastExit)}")
+        append(if (stat.lastExitAt > 0) "最近成功出口 ${sessionExitLabel(stat)} · $elapsed" else sessionExitLabel(stat))
         val total = stat.wifiBytes + stat.cellularBytes
         if (total > 0) append(" · ${formatBytes(total)}")
         if (stat.blockedFlows > 0) append(" · 阻断 ${stat.blockedFlows}")
@@ -2662,7 +2790,7 @@ private fun LogsScreen(uidToLabel: Map<Int, String>) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
-    onProbeOptions: (String, Int) -> Unit,
+    onHideRecent: (Boolean) -> Unit,
     settings: AppSettings,
     onToggleResetFallback: (Boolean) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
@@ -2677,6 +2805,19 @@ private fun SettingsScreen(
     onResetAll: () -> Unit,
 ) {
     val context = LocalContext.current
+    var confirmV6 by remember { mutableStateOf(false) }
+    if (confirmV6 && !settings.proxyIpv6Enabled) {
+        AlertDialog(
+            onDismissRequest = { confirmV6 = false },
+            title = { Text("开启代理 IPv6？") },
+            text = { Text("请确认节点入口、代理服务器和出口网络都支持 IPv6，否则部分连接可能失败。开启后，代理连接、DNS 解析和出口检测均可使用 IPv6。Wi-Fi 和移动数据直连不受影响。") },
+            confirmButton = { TextButton(onClick = {
+                confirmV6 = false
+                if (!ConfigLock.locked.value) onToggleProxyIpv6(true)
+            }) { Text("确认开启") } },
+            dismissButton = { TextButton(onClick = { confirmV6 = false }) { Text("取消") } },
+        )
+    }
     var showWifiDnsDialog by remember { mutableStateOf(false) }
     var showProxyDnsDialog by remember { mutableStateOf(false) }
     var showCellularDnsDialog by remember { mutableStateOf(false) }
@@ -2693,7 +2834,7 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        item { ProbeSettings(settings, onProbeOptions) }
+        item { NetworkOptions() }
         // Routing settings
         item {
             Card(
@@ -2725,6 +2866,13 @@ private fun SettingsScreen(
                         subtitle = "用于配置 Google Play Services (GMS)、下载管理器等后台组件",
                         checked = settings.showSystemApps,
                         onCheckedChange = onToggleSystemApps,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingSwitchRow(
+                        title = "在最近任务中隐藏",
+                        subtitle = "仍可从桌面打开。部分系统可能影响后台加锁。",
+                        checked = settings.hideRecent,
+                        onCheckedChange = onHideRecent,
                     )
                 }
             }
@@ -2768,9 +2916,11 @@ private fun SettingsScreen(
 
                     SettingSwitchRow(
                         title = "代理 IPv6",
-                        subtitle = "允许代理访问 IPv6 目标并解析 IPv6 地址。仅在节点支持时开启，不影响直连。",
+                        subtitle = "关闭时，节点解析、代理连接与检测仅用 IPv4。Wi-Fi 和移动数据直连不受影响。",
                         checked = settings.proxyIpv6Enabled,
-                        onCheckedChange = onToggleProxyIpv6,
+                        onCheckedChange = { if (com.dualroute.app.model.confirmProxyV6(settings.proxyIpv6Enabled, it, ConfigLock.locked.value)) {
+                                confirmV6 = true
+                            } else if (!it && !ConfigLock.locked.value) onToggleProxyIpv6(false) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -3270,7 +3420,7 @@ private fun formatProxyDnsLabel(mode: ProxyDnsMode, customRaw: String): String =
         mode.labelZh
     }
 
-private fun exitLabelZh(code: String): String = when (code) {
+internal fun exitLabelZh(code: String): String = when (code) {
     "WIFI" -> "Wi-Fi"
     "WIFI_PROXY" -> "Wi-Fi·代理"
     "CELLULAR" -> "数据"
@@ -3281,7 +3431,7 @@ private fun exitLabelZh(code: String): String = when (code) {
     else -> code
 }
 
-private fun formatBytes(bytes: Long): String {
+internal fun formatBytes(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024) return String.format(java.util.Locale.getDefault(), "%.1f KB", kb)

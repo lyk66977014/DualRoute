@@ -15,6 +15,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppliedSnapshotProbeAndDiffTest {
+    @Test fun widgetKeepsBindingsAndSkipsRestrictedLiteral() {
+        val nodes = listOf(node("six").copy(host = "2001:db8::1"), node("four").copy(host = "192.0.2.1"))
+        val rules = listOf(AppRoutingRule(policy = AppNetworkPolicy.WIFI_ONLY,
+            wifiOutbound = OutboundRef(OutboundType.PROXY, listOf("six", "four"))))
+        val rows = boundNodeLabels(nodes, rules, false)
+        assertEquals(listOf(true, false), rows.map { it.requiresV6 })
+        assertEquals("four", rows.first { !it.requiresV6 }.nodeId)
+        assertFalse(boundNodeLabels(nodes, rules, true).first().requiresV6)
+    }
+
 
     @Test fun statusRowsMatchEachNetworkAndNodeWithoutDuplicates() {
         val wifi = OutboundRef(OutboundType.PROXY, listOf("uk", "jp", "missing"))
