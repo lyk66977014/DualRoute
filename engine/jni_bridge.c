@@ -23,6 +23,7 @@ extern void goResetConnectionsForUid(int uid);
 extern void goResetFallbackForRecoveredKind(const char *kind);
 extern void goProbeCatalog(const char *payload);
 extern char *goGetStatsJson(void);
+extern char *goDiagnostic(int);
 
 static JavaVM *g_jvm = NULL;
 static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -245,6 +246,16 @@ JNIEXPORT jstring JNICALL
 Java_com_dualroute_app_core_NativeEngine_nativeGetStatsJson(JNIEnv *env, jobject thiz) {
     (void)thiz;
     char *s = goGetStatsJson();
+    jstring out = (*env)->NewStringUTF(env, s ? s : "{}");
+    if (s != NULL) {
+        free(s);
+    }
+    return out;
+}
+JNIEXPORT jstring JNICALL
+Java_com_dualroute_app_core_NativeEngine_nativeDiagnostic(JNIEnv *env, jobject thiz, jint cmd) {
+    (void)thiz;
+    char *s = goDiagnostic(cmd);
     jstring out = (*env)->NewStringUTF(env, s ? s : "{}");
     if (s != NULL) {
         free(s);

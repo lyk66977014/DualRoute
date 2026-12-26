@@ -129,6 +129,7 @@ type PoliciesEnvelope struct {
 }
 
 type RouteDecision struct {
+	trace          *diagFlow
 	statsStack     uint64
 	statsPort      int
 	statsProto     string
@@ -1154,6 +1155,9 @@ func (r *Router) decidePacket(stack uint64, proto string, uid int, dstIP net.IP,
 	defer r.mu.RUnlock()
 	defer func() {
 		dec.statsStack, dec.statsPort, dec.statsProto, dec.IsV6 = stack, dstPort, proto, isV6
+		if m := activeDiag(); m != nil {
+			dec.trace = m.decision(uid, policy, proto, dstIP, dstPort, isV6, r.rules[uid], r.nets, dec, r.proxyIPv4Only)
+		}
 		if !dec.Allow {
 			r.blockLocked(uid, dec, dec.Reason)
 		}

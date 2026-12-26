@@ -26,6 +26,7 @@ var (
 
 //export goStartEngine
 func goStartEngine(tunFd C.int, mtu C.int) C.int {
+	diagMark("start_request")
 	engineMu.Lock()
 	oldTun := globalTun
 	ts, err := StartTunStack(globalRt, int(tunFd), int(mtu))
@@ -38,8 +39,10 @@ func goStartEngine(tunFd C.int, mtu C.int) C.int {
 			oldTun.Stop()
 		}
 		logWarn("StartTunStack failed: " + err.Error())
+		diagMark("tun_failed")
 		return -1
 	}
+	diagMark("tun_ready")
 	globalTun = ts
 	engineMu.Unlock()
 
@@ -51,6 +54,7 @@ func goStartEngine(tunFd C.int, mtu C.int) C.int {
 
 //export goStopEngine
 func goStopEngine() {
+	diagMark("stop_request")
 	engineMu.Lock()
 	ts := globalTun
 	globalTun = nil
@@ -58,6 +62,7 @@ func goStopEngine() {
 
 	if ts != nil {
 		ts.Stop()
+		diagMark("tun_stopped")
 	}
 }
 
@@ -100,21 +105,25 @@ func goUpdateNetworks(
 	decodeLinkDNS(C.GoString(wifiDnsJson), &ns.Wifi)
 	decodeLinkDNS(C.GoString(cellDnsJson), &ns.Cellular)
 	globalRt.UpdateNetworks(ns)
+	diagMark("networks")
 }
 
 //export goUpdatePolicies
 func goUpdatePolicies(policiesJson *C.char) {
 	globalRt.UpdatePoliciesJSON(C.GoString(policiesJson))
+	diagMark("policies")
 }
 
 //export goResetConnectionsForNetwork
 func goResetConnectionsForNetwork(oldHandle C.uint64_t) {
 	globalRt.ResetByNetwork(uint64(oldHandle))
+	diagMark("reset_network")
 }
 
 //export goResetConnectionsForUid
 func goResetConnectionsForUid(uid C.int) {
 	globalRt.ResetByUID(int(uid))
+	diagMark("reset_uid")
 }
 
 //export goResetFallbackForRecoveredKind
@@ -136,3 +145,6 @@ func goGetStatsJson() *C.char {
 }
 
 func main() {}
+
+//export goDiagnostic
+func goDiagnostic(cmd C.int) *C.char { return C.CString(jniSafeJSON(diagCommand(int(cmd)))) }
